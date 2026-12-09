@@ -7,6 +7,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, PipeReader, Read, Write};
+use std::ops::{Index, IndexMut};
 use std::sync::{Condvar, Mutex};
 
 use rustix::fd::AsFd;
@@ -18,45 +19,96 @@ use super::hci::{self, PAGE_SCAN, SUCCESS};
 use crate::address::Address;
 
 /// The kernel's virtual controller driver.
-pub const VHCI: &str = "/dev/vhci";
+pub(super) const VHCI: &str = "/dev/vhci";
+
+/// One of the two controllers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Side {
+    First,
+    Second,
+}
+
+impl Side {
+    /// Both, the first first.
+    pub(super) const BOTH: [Self; 2] = [Self::First, Self::Second];
+
+    /// The controller across the air from this one.
+    const fn other(self) -> Self {
+        match self {
+            Self::First => Self::Second,
+            Self::Second => Self::First,
+        }
+    }
+}
+
+/// What each of the two controllers has, read by its [`Side`]: an index
+/// always in range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Pair<T>(pub(super) [T; 2]);
+
+impl<T> Index<Side> for Pair<T> {
+    type Output = T;
+
+    fn index(&self, side: Side) -> &T {
+        let [first, second] = &self.0;
+        match side {
+            Side::First => first,
+            Side::Second => second,
+        }
+    }
+}
+
+impl<T> IndexMut<Side> for Pair<T> {
+    fn index_mut(&mut self, side: Side) -> &mut T {
+        let [first, second] = &mut self.0;
+        match side {
+            Side::First => first,
+            Side::Second => second,
+        }
+    }
+}
 
 /// Two controllers, what is known of them, and a wake for whoever waits on
 /// it.
 #[derive(Debug)]
-pub struct Air {
-    pub ends: [End; 2],
-    pub state: Mutex<State>,
-    pub changed: Condvar,
+pub(super) struct Air {
+    pub(super) ends: Pair<End>,
+    pub(super) state: Mutex<State>,
+    pub(super) changed: Condvar,
 }
 
 /// One controller: the driver's file the kernel speaks to it on, and the
 /// address drawn for it.
 #[derive(Debug)]
-pub struct End {
+pub(super) struct End {
     file: File,
-    pub address: Address,
+    pub(super) address: Address,
 }
 
 #[derive(Debug, Default)]
-pub struct State {
+pub(super) struct State {
     /// Each controller's index, `hci<index>`, once the kernel said it.
-    pub index: [Option<u16>; 2],
+    pub(super) index: Pair<Option<u16>>,
     /// Whether the kernel powered each on: it wrote the controller's name.
-    pub powered: [bool; 2],
+    pub(super) powered: Pair<bool>,
     /// Each controller's scan, as the kernel last wrote it.
-    pub scan: [u8; 2],
+    pub(super) scan: Pair<u8>,
     /// Each ACL link: its handle on each controller.
-    links: Vec<[u16; 2]>,
+    links: Vec<Pair<u16>>,
     handles: u16,
     /// Commands answered as unknown, for a failure to name.
-    pub unknown: Vec<u16>,
+    pub(super) unknown: Vec<u16>,
     /// Why the air stopped.
-    pub failed: Option<String>,
+    pub(super) failed: Option<String>,
 }
+
+/// What one packet from the kernel calls for: each packet to send, with the
+/// controller it goes to, in order.
+type Answers = Vec<(Side, Vec<u8>)>;
 
 impl End {
     /// A controller the kernel makes, at an address drawn for it.
-    pub fn made() -> Result<Self> {
+    pub(super) fn made() -> Result<Self> {
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -70,11 +122,11 @@ impl End {
 }
 
 impl Air {
-    /// What the kernel says to controller `end`, answered until `stopped`
+    /// What the kernel says to controller `side`, answered until `stopped`
     /// is closed.
-    pub fn carry(&self, end: usize, stopped: &PipeReader) {
+    pub(super) fn carry(&self, side: Side, stopped: &PipeReader) {
         let mut buffer = vec![0; 4096];
-        let mut file = &self.ends[end].file;
+        let mut file = &self.ends[side].file;
         loop {
             match ready(&[file.as_fd(), stopped.as_fd()], None) {
                 Ok(woke) if woke.get(1).copied().unwrap_or(true) => return,
@@ -82,13 +134,16 @@ impl Air {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return self.fail(format!("waiting on {VHCI}: {error}")),
             }
-            let heard = match file.read(&mut buffer) {
+            let read = match file.read(&mut buffer) {
                 Ok(0) => return self.fail(format!("{VHCI} closed")),
-                Ok(heard) => heard,
+                Ok(read) => read,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return self.fail(format!("reading {VHCI}: {error}")),
             };
-            if let Err(error) = self.heard(end, &buffer[..heard]) {
+            let Some(packet) = buffer.get(..read) else {
+                return self.fail(format!("{VHCI} read past its buffer"));
+            };
+            if let Err(error) = self.heard(side, packet) {
                 return self.fail(format!("answering the kernel: {error}"));
             }
         }
@@ -99,49 +154,57 @@ impl Air {
         self.changed.notify_all();
     }
 
-    fn send(&self, end: usize, packet: &[u8]) -> io::Result<()> {
-        let mut file = &self.ends[end].file;
+    fn send(&self, side: Side, packet: &[u8]) -> io::Result<()> {
+        let mut file = &self.ends[side].file;
         file.write_all(packet)
     }
 
-    fn heard(&self, end: usize, packet: &[u8]) -> io::Result<()> {
+    /// One packet the kernel wrote to `side`, taken into the state under its
+    /// lock, and what it calls for written once the lock is let go: a write
+    /// to the driver is no wait the other controller's thread should share.
+    /// Whoever waits on the state is woken once the answers are out.
+    fn heard(&self, side: Side, packet: &[u8]) -> io::Result<()> {
         let mut state = self.state.locked();
-        match packet {
+        let answers = match packet {
             [hci::VENDOR, _, low, high] => {
-                state.index[end] = Some(u16::from_le_bytes([*low, *high]));
-                self.changed.notify_all();
-                Ok(())
+                state.index[side] = Some(u16::from_le_bytes([*low, *high]));
+                Vec::new()
             }
             [hci::COMMAND, low, high, _, parameters @ ..] => {
                 let opcode = u16::from_le_bytes([*low, *high]);
-                self.command(&mut state, end, opcode, parameters)
+                self.command(&mut state, side, opcode, parameters)?
             }
-            [hci::ACL, data @ ..] => self.acl(&state, end, data),
-            _ => Ok(()),
+            [hci::ACL, data @ ..] => Self::acl(&state, side, data)?,
+            _ => Vec::new(),
+        };
+        drop(state);
+        for (to, answer) in answers {
+            self.send(to, &answer)?;
         }
+        self.changed.notify_all();
+        Ok(())
     }
 
     fn command(
         &self,
         state: &mut State,
-        end: usize,
+        side: Side,
         opcode: u16,
         parameters: &[u8],
-    ) -> io::Result<()> {
-        let other = 1 - end;
-        match opcode {
-            hci::CREATE_CONNECTION => self.page(state, end, parameters),
-            hci::ACCEPT_CONNECTION => self.connect(state, end),
+    ) -> io::Result<Answers> {
+        let other = side.other();
+        let begun = (side, hci::status(opcode, SUCCESS));
+        Ok(match opcode {
+            hci::CREATE_CONNECTION => self.page(state, side, parameters)?,
+            hci::ACCEPT_CONNECTION => self.connect(state, side)?,
             hci::REJECT_CONNECTION => {
-                self.send(end, &hci::status(opcode, SUCCESS))?;
                 let reason = parameters.get(6).copied();
                 let reason = reason.unwrap_or(hci::LIMITED_RESOURCES);
-                let refused = connection_complete(reason, 0, self.ends[end].address);
-                self.send(other, &refused)
+                let refused = connection_complete(reason, 0, self.ends[side].address)?;
+                vec![begun, (other, refused)]
             }
-            hci::DISCONNECT => self.disconnect(state, end, parameters),
+            hci::DISCONNECT => Self::disconnect(state, side, parameters)?,
             hci::READ_REMOTE_FEATURES | hci::READ_CLOCK_OFFSET => {
-                self.send(end, &hci::status(opcode, SUCCESS))?;
                 let (code, zeros) = if opcode == hci::READ_REMOTE_FEATURES {
                     (hci::REMOTE_FEATURES_COMPLETE, 8)
                 } else {
@@ -149,33 +212,31 @@ impl Air {
                 };
                 let mut done = vec![SUCCESS];
                 done.extend(parameters.get(..2).unwrap_or(&[0, 0]));
-                done.resize(done.len() + zeros, 0);
-                self.send(end, &hci::event(code, &done))
+                done.extend(std::iter::repeat_n(0, zeros));
+                vec![begun, (side, hci::event(code, &done)?)]
             }
             hci::REMOTE_NAME_REQUEST => {
-                self.send(end, &hci::status(opcode, SUCCESS))?;
                 let asked = parameters.get(..6).unwrap_or(&[0; 6]);
                 let known = asked == self.ends[other].address.wire();
                 let mut done = vec![if known { SUCCESS } else { hci::PAGE_TIMEOUT }];
                 done.extend(asked);
                 done.extend(hci::name());
-                self.send(end, &hci::event(hci::REMOTE_NAME_COMPLETE, &done))
+                vec![begun, (side, hci::event(hci::REMOTE_NAME_COMPLETE, &done)?)]
             }
             hci::WRITE_SCAN_ENABLE | hci::WRITE_LOCAL_NAME => {
                 if opcode == hci::WRITE_SCAN_ENABLE {
-                    state.scan[end] = parameters.first().copied().unwrap_or(0);
+                    state.scan[side] = parameters.first().copied().unwrap_or(0);
                 } else {
-                    state.powered[end] = true;
+                    state.powered[side] = true;
                 }
-                self.changed.notify_all();
-                self.send(end, &hci::complete(opcode, &[SUCCESS]))
+                vec![(side, hci::complete(opcode, &[SUCCESS])?)]
             }
             _ if hci::group(opcode) == hci::LINK_CONTROL => {
                 state.unknown.push(opcode);
-                self.send(end, &hci::status(opcode, hci::UNKNOWN_COMMAND))
+                vec![(side, hci::status(opcode, hci::UNKNOWN_COMMAND))]
             }
             _ => {
-                let wire = self.ends[end].address.wire();
+                let wire = self.ends[side].address.wire();
                 let returned = match hci::read(opcode, wire, parameters) {
                     Some(read) => [&[SUCCESS][..], &read].concat(),
                     // Link policy's and the controller's settings: taken.
@@ -185,79 +246,92 @@ impl Air {
                         vec![hci::UNKNOWN_COMMAND]
                     }
                 };
-                self.send(end, &hci::complete(opcode, &returned))
+                vec![(side, hci::complete(opcode, &returned)?)]
             }
-        }
+        })
     }
 
-    /// A page from `end`: a connection request on the other controller
+    /// A page from `side`: a connection request on the other controller
     /// where it is the device paged and answers pages, a page timeout else.
-    fn page(&self, state: &State, end: usize, parameters: &[u8]) -> io::Result<()> {
-        let other = 1 - end;
-        self.send(end, &hci::status(hci::CREATE_CONNECTION, SUCCESS))?;
-        let mut paged = [0; 6];
-        paged.copy_from_slice(parameters.get(..6).unwrap_or(&[0; 6]));
+    fn page(&self, state: &State, side: Side, parameters: &[u8]) -> io::Result<Answers> {
+        let other = side.other();
+        let begun = (side, hci::status(hci::CREATE_CONNECTION, SUCCESS));
+        let paged: [u8; 6] = parameters.first_chunk().copied().unwrap_or([0; 6]);
         if paged == self.ends[other].address.wire() && state.scan[other] & PAGE_SCAN != 0 {
-            let mut request = self.ends[end].address.wire().to_vec();
-            request.extend([0, 0, 0, hci::ACL_LINK]);
-            return self.send(other, &hci::event(hci::CONNECTION_REQUEST, &request));
+            let request = [
+                &self.ends[side].address.wire()[..],
+                &[0, 0, 0, hci::ACL_LINK],
+            ]
+            .concat();
+            let request = hci::event(hci::CONNECTION_REQUEST, &request)?;
+            return Ok(vec![begun, (other, request)]);
         }
-        let timed_out = connection_complete(hci::PAGE_TIMEOUT, 0, Address::from_wire(paged));
-        self.send(end, &timed_out)
+        let timed_out = connection_complete(hci::PAGE_TIMEOUT, 0, Address::from_wire(paged))?;
+        Ok(vec![begun, (side, timed_out)])
     }
 
-    /// The page `end` accepted: an ACL link, a handle on each controller.
-    fn connect(&self, state: &mut State, end: usize) -> io::Result<()> {
-        let other = 1 - end;
-        self.send(end, &hci::status(hci::ACCEPT_CONNECTION, SUCCESS))?;
-        let mut link = [0; 2];
-        for side in [end, other] {
-            state.handles += 1;
-            link[side] = state.handles;
+    /// The page `side` accepted: an ACL link, a handle on each controller.
+    fn connect(&self, state: &mut State, side: Side) -> io::Result<Answers> {
+        let other = side.other();
+        let mut link = Pair::default();
+        for at in [side, other] {
+            state.handles = state
+                .handles
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("every connection handle is spent"))?;
+            link[at] = state.handles;
         }
         state.links.push(link);
-        let (here, there) = (self.ends[end].address, self.ends[other].address);
-        self.send(end, &connection_complete(SUCCESS, link[end], there))?;
-        self.send(other, &connection_complete(SUCCESS, link[other], here))
+        let (here, there) = (self.ends[side].address, self.ends[other].address);
+        Ok(vec![
+            (side, hci::status(hci::ACCEPT_CONNECTION, SUCCESS)),
+            (side, connection_complete(SUCCESS, link[side], there)?),
+            (other, connection_complete(SUCCESS, link[other], here)?),
+        ])
     }
 
-    fn disconnect(&self, state: &mut State, end: usize, parameters: &[u8]) -> io::Result<()> {
-        self.send(end, &hci::status(hci::DISCONNECT, SUCCESS))?;
+    fn disconnect(state: &mut State, side: Side, parameters: &[u8]) -> io::Result<Answers> {
+        let begun = (side, hci::status(hci::DISCONNECT, SUCCESS));
         let handle = handle_of(parameters);
         let reason = parameters.get(2).copied();
         let reason = reason.unwrap_or(hci::LOCAL_HOST_TERMINATED);
-        let Some(at) = state.links.iter().position(|link| link[end] == handle) else {
-            return Ok(());
+        let Some(at) = state.links.iter().position(|link| link[side] == handle) else {
+            return Ok(vec![begun]);
         };
         let link = state.links.remove(at);
-        let local = disconnection_complete(link[end], hci::LOCAL_HOST_TERMINATED);
-        self.send(end, &local)?;
-        self.send(1 - end, &disconnection_complete(link[1 - end], reason))
+        let local = disconnection_complete(link[side], hci::LOCAL_HOST_TERMINATED)?;
+        let other = side.other();
+        Ok(vec![
+            begun,
+            (side, local),
+            (other, disconnection_complete(link[other], reason)?),
+        ])
     }
 
-    /// An ACL packet from `end`'s host: to the other host on its handle for
-    /// the link, and the packet counted done to `end`'s.
-    fn acl(&self, state: &State, end: usize, data: &[u8]) -> io::Result<()> {
-        let handle = handle_of(data);
-        let Some(link) = state.links.iter().find(|link| link[end] == handle) else {
-            return Ok(());
+    /// An ACL packet from `side`'s host: to the other host on its handle for
+    /// the link, and the packet counted done to `side`'s.
+    fn acl(state: &State, side: Side, data: &[u8]) -> io::Result<Answers> {
+        let [low, high, rest @ ..] = data else {
+            return Ok(Vec::new());
         };
-        let head = u16::from_le_bytes([data[0], data[1]]);
+        let head = u16::from_le_bytes([*low, *high]);
+        let handle = head & 0x0fff;
+        let Some(link) = state.links.iter().find(|link| link[side] == handle) else {
+            return Ok(Vec::new());
+        };
         // A host's first packet that is not to be flushed reaches the other
         // host as a first packet; a continuing one as it was.
         let boundary = match (head >> 12) & 0x3 {
             0 => 2,
             other => other,
         };
-        let head = link[1 - end] | (boundary << 12) | (head & 0xc000);
-        let mut forwarded = vec![hci::ACL];
-        forwarded.extend(head.to_le_bytes());
-        forwarded.extend(&data[2..]);
-        self.send(1 - end, &forwarded)?;
-        let mut done = vec![1];
-        done.extend(handle.to_le_bytes());
-        done.extend(1u16.to_le_bytes());
-        self.send(end, &hci::event(hci::COMPLETED_PACKETS, &done))
+        let other = side.other();
+        let head = link[other] | (boundary << 12) | (head & 0xc000);
+        let forwarded = [&[hci::ACL][..], &head.to_le_bytes(), rest].concat();
+        let [handle_low, handle_high] = handle.to_le_bytes();
+        // One handle, one packet done on it.
+        let done = hci::event(hci::COMPLETED_PACKETS, &[1, handle_low, handle_high, 1, 0])?;
+        Ok(vec![(other, forwarded), (side, done)])
     }
 }
 
@@ -269,15 +343,13 @@ fn handle_of(parameters: &[u8]) -> u16 {
     }
 }
 
-fn connection_complete(status: u8, handle: u16, peer: Address) -> Vec<u8> {
-    let mut parameters = vec![status];
-    parameters.extend(handle.to_le_bytes());
-    parameters.extend(peer.wire());
-    parameters.extend([hci::ACL_LINK, 0]);
+fn connection_complete(status: u8, handle: u16, peer: Address) -> io::Result<Vec<u8>> {
+    let [low, high] = handle.to_le_bytes();
+    let parameters = [&[status, low, high][..], &peer.wire(), &[hci::ACL_LINK, 0]].concat();
     hci::event(hci::CONNECTION_COMPLETE, &parameters)
 }
 
-fn disconnection_complete(handle: u16, reason: u8) -> Vec<u8> {
+fn disconnection_complete(handle: u16, reason: u8) -> io::Result<Vec<u8>> {
     let [low, high] = handle.to_le_bytes();
     hci::event(hci::DISCONNECTION_COMPLETE, &[SUCCESS, low, high, reason])
 }

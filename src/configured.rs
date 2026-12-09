@@ -22,13 +22,13 @@ impl Configured for BluetoothTransport {
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         let channel = u8::try_from(settings.integer("channel"))
-            .map_err(|_| protocol_error("a server channel outside 1 to 30"))?;
+            .map_err(|e| protocol_error(format!("a server channel outside 1 to 30: {e}")))?;
         let link: Arc<dyn Link> = match address {
             "loopback" => Arc::new(OnRadio::new(Arc::new(LoopbackRadio::new()))),
             device => {
-                let device = Address::parse(device).map_err(|_| {
+                let device = Address::parse(device).map_err(|e| {
                     protocol_error(format!(
-                        "{device:?} is neither `loopback` nor a device address"
+                        "{device:?} is neither `loopback` nor a device address: {e}"
                     ))
                 })?;
                 let psm = psm(settings.integer("psm"))?;

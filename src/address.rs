@@ -28,9 +28,11 @@ impl Address {
     /// # Errors
     /// Text `net::mac` does not read, or not six octets.
     pub fn parse(text: &str) -> Result<Self> {
-        <[u8; 6]>::try_from(net::mac::parse(text)?)
+        net::mac::parse(text)?
+            .as_array::<6>()
+            .copied()
             .map(Self)
-            .map_err(|_| protocol_error(format!("{text:?} is not six octets, as a device is")))
+            .ok_or_else(|| protocol_error(format!("{text:?} is not six octets, as a device is")))
     }
 
     /// As HCI and `bdaddr_t` carry it: least significant octet first.
@@ -58,6 +60,7 @@ impl fmt::Display for Address {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn an_address_is_written_as_ieee_802_writes_it_and_carried_backwards() {
@@ -66,7 +69,7 @@ mod tests {
         assert_eq!(address.wire(), [0xad, 0xde, 0x36, 0xd3, 0xa8, 0x70]);
         assert_eq!(Address::from_wire(address.wire()), address);
         assert_eq!(Address::ANY.to_string(), "00:00:00:00:00:00");
-        assert!(Address::parse("70:a8:d3:36:de").is_err(), "five octets");
-        assert!(Address::parse("loopback").is_err(), "no address");
+        assert_matches!(Address::parse("70:a8:d3:36:de"), Err(_), "five octets");
+        assert_matches!(Address::parse("loopback"), Err(_), "no address");
     }
 }

@@ -101,31 +101,28 @@ impl Frame {
 
     /// The frame as the L2CAP channel carries it.
     ///
-    /// # Panics
-    /// Where its information is over [`MAX_FRAME`], which [`Frame::new`]
-    /// refuses: a frame built around it.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = vec![(self.dlci << 2) | EA_CR, self.control.byte()];
-        // The length shifted past its extension bit, least significant
-        // octet first: one octet, the bit set, where seven bits hold it.
+    /// # Errors
+    /// Information over [`MAX_FRAME`], which [`Frame::new`] refuses: a frame
+    /// built around it.
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let length = u16::try_from(self.information.len())
             .ok()
             .and_then(|length| length.checked_mul(2))
-            .expect("a frame should carry at most MAX_FRAME, as Frame::new holds it");
-        match length.to_le_bytes() {
-            [low, 0] => out.push(low | 1),
-            both => out.extend_from_slice(&both),
-        }
-        let checked = if self.control == Control::Uih {
-            2
-        } else {
-            out.len()
+            .ok_or_else(|| protocol_error("more than one RFCOMM frame can say"))?;
+        let opening = [(self.dlci << 2) | EA_CR, self.control.byte()];
+        // The length shifted past its extension bit, least significant
+        // octet first: one octet, the bit set, where seven bits hold it.
+        let head = match length.to_le_bytes() {
+            [low, 0] => [opening.as_slice(), &[low | 1]].concat(),
+            both => [opening, both].concat(),
         };
-        let check = CRC_8_TS_27_010.checksum(&out[..checked]);
-        out.extend_from_slice(&self.information);
-        out.push(check);
-        out
+        let checked = if self.control == Control::Uih {
+            opening.as_slice()
+        } else {
+            head.as_slice()
+        };
+        let check = CRC_8_TS_27_010.checksum(checked);
+        Ok([head.as_slice(), &self.information, &[check]].concat())
     }
 
     /// Exactly one frame, its check sequence checked.
@@ -135,22 +132,31 @@ impl Frame {
     /// bytes do not match, or a check sequence that does not check.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let cut = || protocol_error("a frame cut off before its check sequence");
-        let address = *bytes.first().ok_or_else(cut)?;
-        let control = Control::from_byte(*bytes.get(1).ok_or_else(cut)?)?;
-        let first = *bytes.get(2).ok_or_else(cut)?;
+        let Some((&opening, after)) = bytes.split_first_chunk::<2>() else {
+            return Err(cut());
+        };
+        let [address, byte] = opening;
+        let control = Control::from_byte(byte)?;
+        let (&first, after) = after.split_first().ok_or_else(cut)?;
         let (length, at) = if first & 1 != 0 {
             (usize::from(first >> 1), 3)
         } else {
-            let second = *bytes.get(3).ok_or_else(cut)?;
+            let &second = after.first().ok_or_else(cut)?;
             (usize::from(first >> 1) | (usize::from(second) << 7), 4)
         };
-        let information = bytes.get(at..at + length).ok_or_else(cut)?;
-        let check = *bytes.get(at + length).ok_or_else(cut)?;
-        if bytes.len() != at + length + 1 {
-            return Err(protocol_error("bytes after the check sequence"));
-        }
-        let checked = if control == Control::Uih { 2 } else { at };
-        if CRC_8_TS_27_010.checksum(&bytes[..checked]) != check {
+        let (head, rest) = bytes.split_at_checked(at).ok_or_else(cut)?;
+        let (information, rest) = rest.split_at_checked(length).ok_or_else(cut)?;
+        let check = match *rest {
+            [check] => check,
+            [] => return Err(cut()),
+            _ => return Err(protocol_error("bytes after the check sequence")),
+        };
+        let checked = if control == Control::Uih {
+            opening.as_slice()
+        } else {
+            head
+        };
+        if CRC_8_TS_27_010.checksum(checked) != check {
             return Err(protocol_error("a check sequence that does not check"));
         }
         Self::new(address >> 2, control, information)
@@ -158,30 +164,36 @@ impl Frame {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a test cuts and spoils the bytes it encoded, where a wrong index fails the test"
+)]
 mod tests {
     use super::*;
+    use std::assert_matches;
+
+    fn encoded(frame: &Frame) -> Vec<u8> {
+        frame.encode().expect("encoded")
+    }
 
     #[test]
     fn a_sabm_on_the_control_channel_is_the_four_bytes_the_specification_shows() {
         let sabm = Frame::command(0, Control::Sabm).expect("frame");
-        assert_eq!(sabm.encode(), [0x03, 0x3f, 0x01, 0x1c]);
+        assert_eq!(encoded(&sabm), [0x03, 0x3f, 0x01, 0x1c]);
         let ua = Frame::command(0, Control::Ua).expect("frame");
-        assert_eq!(ua.encode(), [0x03, 0x73, 0x01, 0xd7]);
-        assert_eq!(Frame::decode(&sabm.encode()).expect("decode"), sabm);
+        assert_eq!(encoded(&ua), [0x03, 0x73, 0x01, 0xd7]);
+        assert_eq!(Frame::decode(&encoded(&sabm)).expect("decode"), sabm);
     }
 
     #[test]
     fn a_uih_frame_checks_only_its_address_and_control() {
         let uih = Frame::new(2, Control::Uih, b"data").expect("frame");
-        let bytes = uih.encode();
-        assert_eq!(&bytes[..3], &[0x0b, 0xef, 0x09]);
-        assert_eq!(
-            bytes[bytes.len() - 1],
-            CRC_8_TS_27_010.checksum(&[0x0b, 0xef])
-        );
+        let bytes = encoded(&uih);
+        assert_eq!(bytes.first_chunk(), Some(&[0x0b, 0xef, 0x09]));
+        assert_eq!(bytes.last(), Some(&CRC_8_TS_27_010.checksum(&[0x0b, 0xef])));
         assert_eq!(Frame::decode(&bytes).expect("decode"), uih);
         let long = Frame::new(2, Control::Uih, &[7; 300]).expect("frame");
-        let bytes = long.encode();
+        let bytes = encoded(&long);
         assert_eq!(
             &bytes[2..4],
             &[0x58, 0x02],
@@ -192,19 +204,26 @@ mod tests {
 
     #[test]
     fn what_is_not_a_frame_is_refused() {
-        let bytes = Frame::new(4, Control::Uih, b"x").expect("frame").encode();
-        assert!(Frame::decode(&bytes[..2]).is_err(), "cut off");
+        let bytes = encoded(&Frame::new(4, Control::Uih, b"x").expect("frame"));
+        assert_matches!(Frame::decode(&bytes[..2]), Err(_), "cut off");
         let mut bad = bytes.clone();
         bad[1] = 0x00;
-        assert!(Frame::decode(&bad).is_err(), "control byte");
+        assert_matches!(Frame::decode(&bad), Err(_), "control byte");
         let mut bad = bytes.clone();
-        let last = bad.len() - 1;
-        bad[last] ^= 1;
-        assert!(Frame::decode(&bad).is_err(), "check sequence");
+        if let Some(last) = bad.last_mut() {
+            *last ^= 1;
+        }
+        assert_matches!(Frame::decode(&bad), Err(_), "check sequence");
         let mut trailing = bytes;
         trailing.push(0);
-        assert!(Frame::decode(&trailing).is_err(), "bytes after");
-        assert!(Frame::command(62, Control::Sabm).is_err(), "reserved DLCI");
-        assert!(Frame::new(2, Control::Uih, &vec![0; MAX_FRAME + 1]).is_err());
+        assert_matches!(Frame::decode(&trailing), Err(_), "bytes after");
+        assert_matches!(Frame::command(62, Control::Sabm), Err(_), "reserved DLCI");
+        assert_matches!(Frame::new(2, Control::Uih, &vec![0; MAX_FRAME + 1]), Err(_));
+        let built = Frame {
+            dlci: 2,
+            control: Control::Uih,
+            information: vec![0; MAX_FRAME + 1],
+        };
+        assert_matches!(built.encode(), Err(_), "a frame built around new");
     }
 }

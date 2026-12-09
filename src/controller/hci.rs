@@ -9,81 +9,85 @@
 //! and a channel at L2CAP's low security opens with no pairing; and no
 //! optional command supported, so it reads none of them.
 
-/// A command, host to controller.
-pub const COMMAND: u8 = 0x01;
-/// ACL data, either way.
-pub const ACL: u8 = 0x02;
-/// An event, controller to host.
-pub const EVENT: u8 = 0x04;
-/// The vhci driver's own packet: the device it made, and its index.
-pub const VENDOR: u8 = 0xff;
+use std::io;
 
-pub const CONNECTION_COMPLETE: u8 = 0x03;
-pub const CONNECTION_REQUEST: u8 = 0x04;
-pub const DISCONNECTION_COMPLETE: u8 = 0x05;
-pub const REMOTE_NAME_COMPLETE: u8 = 0x07;
-pub const REMOTE_FEATURES_COMPLETE: u8 = 0x0b;
+/// A command, host to controller.
+pub(super) const COMMAND: u8 = 0x01;
+/// ACL data, either way.
+pub(super) const ACL: u8 = 0x02;
+/// An event, controller to host.
+const EVENT: u8 = 0x04;
+/// The vhci driver's own packet: the device it made, and its index.
+pub(super) const VENDOR: u8 = 0xff;
+
+pub(super) const CONNECTION_COMPLETE: u8 = 0x03;
+pub(super) const CONNECTION_REQUEST: u8 = 0x04;
+pub(super) const DISCONNECTION_COMPLETE: u8 = 0x05;
+pub(super) const REMOTE_NAME_COMPLETE: u8 = 0x07;
+pub(super) const REMOTE_FEATURES_COMPLETE: u8 = 0x0b;
 const COMMAND_COMPLETE: u8 = 0x0e;
 const COMMAND_STATUS: u8 = 0x0f;
-pub const COMPLETED_PACKETS: u8 = 0x13;
-pub const CLOCK_OFFSET_COMPLETE: u8 = 0x1c;
+pub(super) const COMPLETED_PACKETS: u8 = 0x13;
+pub(super) const CLOCK_OFFSET_COMPLETE: u8 = 0x1c;
 
-pub const CREATE_CONNECTION: u16 = 0x0405;
-pub const DISCONNECT: u16 = 0x0406;
-pub const ACCEPT_CONNECTION: u16 = 0x0409;
-pub const REJECT_CONNECTION: u16 = 0x040a;
-pub const REMOTE_NAME_REQUEST: u16 = 0x0419;
-pub const READ_REMOTE_FEATURES: u16 = 0x041b;
-pub const READ_CLOCK_OFFSET: u16 = 0x041f;
-pub const WRITE_LOCAL_NAME: u16 = 0x0c13;
-pub const WRITE_SCAN_ENABLE: u16 = 0x0c1a;
+pub(super) const CREATE_CONNECTION: u16 = 0x0405;
+pub(super) const DISCONNECT: u16 = 0x0406;
+pub(super) const ACCEPT_CONNECTION: u16 = 0x0409;
+pub(super) const REJECT_CONNECTION: u16 = 0x040a;
+pub(super) const REMOTE_NAME_REQUEST: u16 = 0x0419;
+pub(super) const READ_REMOTE_FEATURES: u16 = 0x041b;
+pub(super) const READ_CLOCK_OFFSET: u16 = 0x041f;
+pub(super) const WRITE_LOCAL_NAME: u16 = 0x0c13;
+pub(super) const WRITE_SCAN_ENABLE: u16 = 0x0c1a;
 
-pub const SUCCESS: u8 = 0x00;
-pub const UNKNOWN_COMMAND: u8 = 0x01;
-pub const PAGE_TIMEOUT: u8 = 0x04;
-pub const LOCAL_HOST_TERMINATED: u8 = 0x16;
+pub(super) const SUCCESS: u8 = 0x00;
+pub(super) const UNKNOWN_COMMAND: u8 = 0x01;
+pub(super) const PAGE_TIMEOUT: u8 = 0x04;
+pub(super) const LOCAL_HOST_TERMINATED: u8 = 0x16;
 /// Why a connection request is rejected where the host gives none.
-pub const LIMITED_RESOURCES: u8 = 0x0d;
+pub(super) const LIMITED_RESOURCES: u8 = 0x0d;
 
 /// Write Scan Enable's page scan: the controller answers a page, so a peer
 /// may connect.
-pub const PAGE_SCAN: u8 = 0x02;
+pub(super) const PAGE_SCAN: u8 = 0x02;
 
 /// The link type an ACL connection is.
-pub const ACL_LINK: u8 = 0x01;
+pub(super) const ACL_LINK: u8 = 0x01;
 
 /// The name each controller gives: what a remote name request reads too.
-pub const NAME: &[u8] = b"Xmip virtual controller";
+const NAME: &[u8] = b"Xmip virtual controller";
 
 /// An event of `code` with `parameters`.
-#[must_use]
-pub fn event(code: u8, parameters: &[u8]) -> Vec<u8> {
+///
+/// # Errors
+/// Parameters over 255 bytes, more than an event's length counts.
+pub(super) fn event(code: u8, parameters: &[u8]) -> io::Result<Vec<u8>> {
     let length = u8::try_from(parameters.len())
-        .expect("an event's parameters should be at most 255 bytes, as a remote name's are");
-    let mut packet = vec![EVENT, code, length];
-    packet.extend_from_slice(parameters);
-    packet
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    Ok([&[EVENT, code, length][..], parameters].concat())
 }
 
 /// Command Complete for `opcode`, `returned` after it: its status first.
-#[must_use]
-pub fn complete(opcode: u16, returned: &[u8]) -> Vec<u8> {
-    let mut parameters = vec![1];
-    parameters.extend(opcode.to_le_bytes());
-    parameters.extend_from_slice(returned);
-    event(COMMAND_COMPLETE, &parameters)
+///
+/// # Errors
+/// As [`event`].
+pub(super) fn complete(opcode: u16, returned: &[u8]) -> io::Result<Vec<u8>> {
+    let [low, high] = opcode.to_le_bytes();
+    event(COMMAND_COMPLETE, &[&[1, low, high][..], returned].concat())
 }
 
 /// Command Status for `opcode`: begun, or refused with `status`.
 #[must_use]
-pub fn status(opcode: u16, status: u8) -> Vec<u8> {
+pub(super) fn status(opcode: u16, status: u8) -> Vec<u8> {
     let [low, high] = opcode.to_le_bytes();
-    event(COMMAND_STATUS, &[status, 1, low, high])
+    // Four parameters: the status, one command the host may send, and the
+    // opcode.
+    vec![EVENT, COMMAND_STATUS, 4, status, 1, low, high]
 }
 
 /// The name, as HCI carries it: 248 octets, zero-padded.
 #[must_use]
-pub fn name() -> Vec<u8> {
+pub(super) fn name() -> Vec<u8> {
     let mut name = NAME.to_vec();
     name.resize(248, 0);
     name
@@ -91,19 +95,19 @@ pub fn name() -> Vec<u8> {
 
 /// The group a command is in: its opcode's upper six bits.
 #[must_use]
-pub const fn group(opcode: u16) -> u16 {
+pub(super) const fn group(opcode: u16) -> u16 {
     opcode >> 10
 }
 
 /// Link control's group: a connection's commands, each begun with Command
 /// Status and finished by an event.
-pub const LINK_CONTROL: u16 = 0x01;
+pub(super) const LINK_CONTROL: u16 = 0x01;
 
 /// What a controller whose address is `wire` returns after the status of
 /// each command the kernel reads it with as it powers it on, or that a host
 /// reads it with later; `None` for one it does not know.
 #[must_use]
-pub fn read(opcode: u16, wire: [u8; 6], parameters: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn read(opcode: u16, wire: [u8; 6], parameters: &[u8]) -> Option<Vec<u8>> {
     Some(match opcode {
         // Local Version: HCI and LMP 4.0, manufacturer 0xffff, the SIG's
         // for tests and internal use.

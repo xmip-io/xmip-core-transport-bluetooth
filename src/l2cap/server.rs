@@ -88,7 +88,7 @@ impl Server {
             }
         };
         Ok(Handled {
-            answers: vec![Frame::new(SIGNALING, &answer.encode())?.encode()],
+            answers: vec![Frame::new(SIGNALING, &answer.encode())?.encode()?],
             sdu: None,
             closed,
         })
@@ -102,7 +102,7 @@ impl Server {
         let remote = self
             .remote
             .ok_or_else(|| protocol_error("an RFCOMM frame before the channel opened"))?;
-        Ok(Frame::new(remote, sdu)?.encode())
+        Frame::new(remote, sdu)?.encode()
     }
 
     /// Whether a channel to RFCOMM is open.
@@ -121,10 +121,14 @@ mod tests {
         Frame::new(SIGNALING, &signal.encode())
             .expect("frame")
             .encode()
+            .expect("encoded")
     }
 
     fn answer(handled: &Handled) -> Signal {
-        let frame = Frame::decode(&handled.answers[0]).expect("l2cap");
+        let [answer] = handled.answers.as_slice() else {
+            panic!("one answer, not {:?}", handled.answers);
+        };
+        let frame = Frame::decode(answer).expect("l2cap");
         Signal::decode(&frame.payload).expect("signal")
     }
 
@@ -145,7 +149,9 @@ mod tests {
                 ..
             }
         );
-        let data = Frame::new(FIRST_DYNAMIC, b"sdu").expect("frame").encode();
+        let data = Frame::new(FIRST_DYNAMIC, b"sdu")
+            .and_then(|frame| frame.encode())
+            .expect("frame");
         let handled = server.handle(&data).expect("data");
         assert_eq!(handled.sdu, Some(b"sdu".to_vec()));
         assert!(handled.answers.is_empty() && !handled.closed);
@@ -159,14 +165,16 @@ mod tests {
         let closed = server.handle(&signal(&close)).expect("close");
         assert!(closed.closed);
         assert_matches!(answer(&closed), Signal::DisconnectionResponse { .. });
-        assert!(server.carried(b"late").is_err(), "nothing open");
+        assert_matches!(server.carried(b"late"), Err(_), "nothing open");
     }
 
     #[test]
     fn what_was_not_opened_is_refused() {
         let mut server = Server::default();
-        let data = Frame::new(FIRST_DYNAMIC, b"x").expect("frame").encode();
-        assert!(server.handle(&data).is_err(), "no channel");
+        let data = Frame::new(FIRST_DYNAMIC, b"x")
+            .and_then(|frame| frame.encode())
+            .expect("frame");
+        assert_matches!(server.handle(&data), Err(_), "no channel");
         let elsewhere = Signal::ConnectionRequest {
             identifier: 1,
             psm: 0x0011,
@@ -180,16 +188,17 @@ mod tests {
                 ..
             }
         );
-        assert!(server.handle(&data).is_err(), "still no channel");
-        assert!(server.handle(&[0, 0, 0x99, 0]).is_err(), "unknown channel");
+        assert_matches!(server.handle(&data), Err(_), "still no channel");
+        assert_matches!(server.handle(&[0, 0, 0x99, 0]), Err(_), "unknown channel");
         let reply = Signal::ConnectionResponse {
             identifier: 1,
             destination: 1,
             source: 1,
             result: 0,
         };
-        assert!(
-            server.handle(&signal(&reply)).is_err(),
+        assert_matches!(
+            server.handle(&signal(&reply)),
+            Err(_),
             "a response to nothing"
         );
     }

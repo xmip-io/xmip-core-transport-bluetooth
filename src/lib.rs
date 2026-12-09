@@ -35,6 +35,9 @@
 //! takes unless it says, `TIMEOUT`, and its PSM, `PSM`, are declared there
 //! with it.
 
+// It reads bytes a Party sent: L2CAP frames, signals and RFCOMM frames.
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
 #[cfg(feature = "default")]
 pub mod address;
 #[cfg(feature = "default")]
@@ -180,7 +183,7 @@ impl BluetoothTransport {
                 Acknowledgement::at_most_once(AT_MOST_ONCE),
             );
             match peer {
-                Peer::Device(address) => arrived.from_peer_mac(&address),
+                Peer::Device(address) => arrived.observing_peer_mac(&address),
                 Peer::Radio(_) => arrived,
             }
         }))
@@ -287,10 +290,12 @@ impl Loopback for BluetoothTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use transport::Configured;
     use transport::payload::{edge_payloads, patterned};
+    use xcore::lock::Locked;
     use xcore::settings::Applies;
     use xcore::settings::Given;
 
@@ -333,8 +338,8 @@ mod tests {
         let arrived = loopback.round(b"scan 4006381333931").expect("round");
         assert_eq!(arrived.bytes, b"scan 4006381333931");
         assert_eq!(arrived.origin_uri, "bt://loopback/3");
-        assert!(loopback.ceiling().is_none());
-        assert!(loopback.refuses(b"anything").is_none());
+        assert_matches!(loopback.ceiling(), None);
+        assert_matches!(loopback.refuses(b"anything"), None);
         assert_eq!(loopback.name(), "bluetooth");
         assert!(loopback.directions().receives() && loopback.directions().sends());
         assert!(loopback.claims().is_none());
@@ -357,11 +362,11 @@ mod tests {
         loopback.send("bt://loopback/7", b"seven").expect("sending");
         let radio = loopback.loopback.as_ref().expect("loopback");
         assert_eq!(radio.take(), Some((14, b"seven".to_vec())));
-        assert!(loopback.send("bt://loopback/31", b"x").is_err());
-        assert!(loopback.send("bt://loopback/zero", b"x").is_err());
-        let error = loopback.round(b"").err();
-        assert!(
-            error.is_none(),
+        assert_matches!(loopback.send("bt://loopback/31", b"x"), Err(_));
+        assert_matches!(loopback.send("bt://loopback/zero", b"x"), Err(_));
+        assert_matches!(
+            loopback.round(b""),
+            Ok(_),
             "an empty Stream is a link with no UIH frames"
         );
     }
@@ -381,14 +386,15 @@ mod tests {
             }
             fn transmit(&self, packet: &[u8]) -> Result<()> {
                 let queue = if self.1 { &self.0.down } else { &self.0.up };
-                queue.lock().expect("lock").push_back(packet.to_vec());
+                queue.locked().push_back(packet.to_vec());
                 Ok(())
             }
             fn receive(&self, timeout: Duration) -> Result<Option<Vec<u8>>> {
                 let queue = if self.1 { &self.0.up } else { &self.0.down };
                 let deadline = std::time::Instant::now() + timeout;
                 loop {
-                    if let Some(packet) = queue.lock().expect("lock").pop_front() {
+                    let packet = queue.locked().pop_front();
+                    if let Some(packet) = packet {
                         return Ok(Some(packet));
                     }
                     if std::time::Instant::now() > deadline {

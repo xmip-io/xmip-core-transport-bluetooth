@@ -16,9 +16,10 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use transport::error::Result;
+use transport::error::{Result, classify, protocol_error};
 use transport::made::{Digested, Made};
 use transport::{Transport, Waiting};
+use xcore::lock::Locked;
 use xmip_core_transport_bluetooth::rfcomm::{self, Control, Frame};
 use xmip_core_transport_bluetooth::{BluetoothTransport, Channel, Link, Peer};
 
@@ -52,19 +53,21 @@ impl Channel for Digesting {
     fn send(&mut self, sdu: &[u8]) -> Result<()> {
         let frame = Frame::decode(sdu)?;
         if frame.control == Control::Uih {
-            assert!(frame.information.len() <= rfcomm::N1, "a frame of N1");
+            if frame.information.len() > rfcomm::N1 {
+                return Err(protocol_error("a UIH frame over N1"));
+            }
             self.digested
                 .write_all(&frame.information)
-                .expect("digested");
+                .map_err(|e| classify("digested", &e))?;
             self.frames += 1;
             return Ok(());
         }
         if frame.control == Control::Disc && frame.dlci != 0 {
             let digested = std::mem::take(&mut self.digested).finish();
-            *self.taken.lock().expect("taken") = Some((digested, self.frames));
+            *self.taken.locked() = Some((digested, self.frames));
         }
         self.answers
-            .push_back(Frame::command(frame.dlci, Control::Ua)?.encode());
+            .push_back(Frame::command(frame.dlci, Control::Ua)?.encode()?);
         Ok(())
     }
 
@@ -110,7 +113,7 @@ fn a_stream_far_larger_than_a_chunk_is_written_in_uih_frames_as_it_is_read_in_bo
         xcore::held::above(|| transport.send_from("", Made::outgoing(LENGTH, &opens)));
     sent.expect("sent");
     println!("bluetooth: {LENGTH} bytes written, {held} bytes held at most");
-    let (digested, frames) = taken.lock().expect("taken").take().expect("a link closed");
+    let (digested, frames) = taken.locked().take().expect("a link closed");
     assert_eq!(digested, Made::digest(LENGTH), "whole and in order");
     let n1 = rfcomm::N1 as u64;
     assert_eq!(frames as u64, LENGTH.div_ceil(n1), "N1 bytes a frame");

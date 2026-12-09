@@ -73,7 +73,7 @@ impl Session {
         };
         answered
             .answers
-            .push(rfcomm::Frame::command(frame.dlci, control)?.encode());
+            .push(rfcomm::Frame::command(frame.dlci, control)?.encode()?);
         Ok(answered)
     }
 }
@@ -119,7 +119,7 @@ pub fn sent(channel: &mut dyn Channel, server: u8, outgoing: &Outgoing<'_>) -> R
         if piece.is_empty() {
             return Ok(());
         }
-        channel.send(&rfcomm::Frame::new(dlci, Control::Uih, piece)?.encode())
+        channel.send(&rfcomm::Frame::new(dlci, Control::Uih, piece)?.encode()?)
     })?;
     command(channel, dlci, Control::Disc)?;
     command(channel, 0, Control::Disc)
@@ -127,7 +127,7 @@ pub fn sent(channel: &mut dyn Channel, server: u8, outgoing: &Outgoing<'_>) -> R
 
 /// `control` on `dlci`, answered with UA.
 fn command(channel: &mut dyn Channel, dlci: u8, control: Control) -> Result<()> {
-    channel.send(&rfcomm::Frame::command(dlci, control)?.encode())?;
+    channel.send(&rfcomm::Frame::command(dlci, control)?.encode()?)?;
     let answer = channel
         .receive()?
         .ok_or_else(|| TransportError::retryable("the peer closed the channel"))?;
@@ -141,18 +141,20 @@ fn command(channel: &mut dyn Channel, dlci: u8, control: Control) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::collections::VecDeque;
 
     fn frame(dlci: u8, control: Control, information: &[u8]) -> Vec<u8> {
         rfcomm::Frame::new(dlci, control, information)
+            .and_then(|frame| frame.encode())
             .expect("frame")
-            .encode()
     }
 
     fn answered(answered: &Answered) -> Control {
-        rfcomm::Frame::decode(&answered.answers[0])
-            .expect("rfcomm")
-            .control
+        let [answer] = answered.answers.as_slice() else {
+            panic!("one answer, not {:?}", answered.answers);
+        };
+        rfcomm::Frame::decode(answer).expect("rfcomm").control
     }
 
     #[test]
@@ -180,7 +182,7 @@ mod tests {
         assert_eq!(answered(&early), Control::Dm, "multiplexer not up");
         let data = session.answer(&frame(2, Control::Uih, b"x")).expect("data");
         assert_eq!(answered(&data), Control::Dm, "link not open");
-        assert!(session.answer(&[0x0b]).is_err(), "not a frame");
+        assert_matches!(session.answer(&[0x0b]), Err(_), "not a frame");
     }
 
     /// A channel whose server is a session in this process.
@@ -190,7 +192,9 @@ mod tests {
         fn send(&mut self, sdu: &[u8]) -> Result<()> {
             let answered = self.0.answer(sdu)?;
             self.1.extend(answered.answers);
-            self.2 = answered.complete.or(self.2.take());
+            if answered.complete.is_some() {
+                self.2 = answered.complete;
+            }
             Ok(())
         }
         fn receive(&mut self) -> Result<Option<Vec<u8>>> {

@@ -59,6 +59,7 @@ impl Line for LoopbackRadio {
             }
             self.arrived.locked().extend(answered.complete);
         }
+        drop(server);
         if handled.closed {
             *self.session.locked() = Session::new();
         }

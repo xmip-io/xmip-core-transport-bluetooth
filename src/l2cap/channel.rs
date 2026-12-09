@@ -23,7 +23,7 @@ fn answered(radio: &dyn Line, timeout: Duration) -> Result<Vec<u8>> {
 
 /// `signal` sent on `radio`, and the signal that answers it.
 fn signaled(radio: &dyn Line, signal: &Signal, timeout: Duration) -> Result<Signal> {
-    radio.transmit(&Frame::new(SIGNALING, &signal.encode())?.encode())?;
+    radio.transmit(&Frame::new(SIGNALING, &signal.encode())?.encode()?)?;
     Signal::decode(&Frame::decode(&answered(radio, timeout)?)?.payload)
 }
 
@@ -76,7 +76,8 @@ impl Opened {
 
 impl Channel for Opened {
     fn send(&mut self, sdu: &[u8]) -> Result<()> {
-        self.radio.transmit(&Frame::new(self.remote, sdu)?.encode())
+        self.radio
+            .transmit(&Frame::new(self.remote, sdu)?.encode()?)
     }
 
     fn receive(&mut self) -> Result<Option<Vec<u8>>> {

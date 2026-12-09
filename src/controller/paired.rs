@@ -53,11 +53,20 @@ impl FarEnd for Paired {
         &self.address
     }
 
+    /// The one Stream; then the listener closed and both controllers
+    /// stopped, gone once it returns.
     fn take_one(self: Box<Self>) -> Result<Taken> {
-        let arrived = self
-            .server
+        let Self {
+            server,
+            controllers,
+            ..
+        } = *self;
+        let arrived = server
             .receive_one()?
             .ok_or_else(|| TransportError::retryable("no peer opened a channel"))?;
-        arrived.taken()
+        let taken = arrived.taken()?;
+        drop(server);
+        controllers.stop()?;
+        Ok(taken)
     }
 }
