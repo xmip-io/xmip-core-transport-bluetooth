@@ -276,17 +276,14 @@ mod tests {
     use transport::Configured;
     use transport::payload::edge_payloads;
     use xcore::settings::Applies;
-    use xcore::settings::Given;
+    use xcore::settings::{Given, given};
 
     #[test]
     fn bluetooth_declares_its_settings_and_reads_through_them() {
-        assert_eq!(
-            BluetoothTransport::SETTINGS.problems(),
-            Vec::<String>::new()
-        );
+        BluetoothTransport::SETTINGS.assert_sound();
         let given = [
             ("channel".to_string(), Given::Integer(7)),
-            ("timeout".to_string(), Given::Text("250ms".to_string())),
+            given("timeout", "250ms"),
         ];
         let built = BluetoothTransport::open("loopback", Applies::Send, &given).expect("built");
         assert_eq!(built.channel, 7);

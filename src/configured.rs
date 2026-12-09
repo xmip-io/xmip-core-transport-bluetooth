@@ -82,21 +82,12 @@ fn kernel(device: Address, _: u16, _: Option<Address>) -> Result<Arc<dyn Link>> 
 mod tests {
     use super::*;
     use transport::Transport;
-    use xcore::settings::{Applies, Given};
-
-    fn given(pairs: &[(&str, Given)]) -> Vec<(String, Given)> {
-        pairs
-            .iter()
-            .map(|(name, value)| ((*name).to_string(), value.clone()))
-            .collect()
-    }
+    use xcore::settings::{Applies, Given, given};
 
     #[test]
     fn a_device_address_is_a_controller_on_a_dynamic_psm() {
-        let send = given(&[
-            ("channel", Given::Integer(5)),
-            ("controller", Given::Text("02:00:00:00:00:01".to_string())),
-        ]);
+        let channel = ("channel".to_string(), Given::Integer(5));
+        let send = [channel.clone(), given("controller", "02:00:00:00:00:01")];
         let built = BluetoothTransport::open("bt://02:00:00:00:00:02", Applies::Send, &send);
         if cfg!(target_os = "linux") {
             let built = built.expect("a controller's Location");
@@ -111,13 +102,13 @@ mod tests {
             );
         }
         for psm in [0x1002, 0x1101, 0x10001] {
-            let wrong = given(&[("channel", Given::Integer(5)), ("psm", Given::Integer(psm))]);
+            let wrong = [channel.clone(), ("psm".to_string(), Given::Integer(psm))];
             assert!(
                 BluetoothTransport::open("bt://02:00:00:00:00:02", Applies::Send, &wrong).is_err(),
                 "{psm:#x}"
             );
         }
-        let nowhere = given(&[("channel", Given::Integer(5))]);
+        let nowhere = [channel];
         let refused = BluetoothTransport::open("bt://nowhere", Applies::Send, &nowhere).err();
         assert!(refused.expect("no device").message.contains("neither"));
         assert_eq!(psm(0x1001).expect("the first"), declaration::PSM);
