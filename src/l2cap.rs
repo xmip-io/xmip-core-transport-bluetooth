@@ -53,12 +53,7 @@ impl Frame {
     /// # Errors
     /// Channel 0, or a payload over [`MAX_PAYLOAD`].
     pub fn new(cid: u16, payload: &[u8]) -> Result<Self> {
-        if cid == 0 {
-            return Err(protocol_error("the null channel identifier"));
-        }
-        if payload.len() > MAX_PAYLOAD {
-            return Err(protocol_error("more than one L2CAP basic frame carries"));
-        }
+        framed(cid, payload)?;
         Ok(Self {
             cid,
             payload: payload.to_vec(),
@@ -71,14 +66,7 @@ impl Frame {
     /// A payload over [`MAX_PAYLOAD`], which [`Frame::new`] refuses: a frame
     /// built around it.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let length = u16::try_from(self.payload.len())
-            .map_err(|e| protocol_error(format!("more than one L2CAP basic frame carries: {e}")))?;
-        Ok([
-            &length.to_le_bytes()[..],
-            &self.cid.to_le_bytes(),
-            &self.payload,
-        ]
-        .concat())
+        written(self.cid, &self.payload)
     }
 
     /// Exactly one frame.
@@ -86,20 +74,66 @@ impl Frame {
     /// # Errors
     /// A frame cut off inside its header, or a length the bytes do not match.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let Some((&[length_low, length_high, cid_low, cid_high], payload)) =
-            bytes.split_first_chunk::<HEADER>()
-        else {
-            return Err(protocol_error("a frame cut off inside its header"));
-        };
-        let length = usize::from(u16::from_le_bytes([length_low, length_high]));
-        if payload.len() != length {
-            return Err(protocol_error(format!(
-                "a length of {length} over {} bytes",
-                payload.len()
-            )));
-        }
-        Self::new(u16::from_le_bytes([cid_low, cid_high]), payload)
+        let (cid, payload) = decoded(bytes)?;
+        Ok(Self {
+            cid,
+            payload: payload.to_vec(),
+        })
     }
+}
+
+/// The channel and payload of exactly one frame, checked as
+/// [`Frame::decode`] checks it, the payload borrowed from `bytes`: what a
+/// frame that is read and not kept is.
+///
+/// # Errors
+/// A frame cut off inside its header, a length the bytes do not match, or
+/// channel 0.
+pub fn decoded(bytes: &[u8]) -> Result<(u16, &[u8])> {
+    let Some((&[length_low, length_high, cid_low, cid_high], payload)) =
+        bytes.split_first_chunk::<HEADER>()
+    else {
+        return Err(protocol_error("a frame cut off inside its header"));
+    };
+    let length = usize::from(u16::from_le_bytes([length_low, length_high]));
+    if payload.len() != length {
+        return Err(protocol_error(format!(
+            "a length of {length} over {} bytes",
+            payload.len()
+        )));
+    }
+    let cid = u16::from_le_bytes([cid_low, cid_high]);
+    framed(cid, payload)?;
+    Ok((cid, payload))
+}
+
+/// `payload` on channel `cid` as the link carries it, checked as
+/// [`Frame::new`] checks it and written once: a frame that is sent is not
+/// kept, so no [`Frame`] holds a copy of what it carries.
+///
+/// # Errors
+/// Channel 0, or a payload over [`MAX_PAYLOAD`].
+pub fn encoded(cid: u16, payload: &[u8]) -> Result<Vec<u8>> {
+    framed(cid, payload)?;
+    written(cid, payload)
+}
+
+/// Whether `cid` and `payload` make a frame: [`Frame::new`]'s checks.
+fn framed(cid: u16, payload: &[u8]) -> Result<()> {
+    if cid == 0 {
+        return Err(protocol_error("the null channel identifier"));
+    }
+    if payload.len() > MAX_PAYLOAD {
+        return Err(protocol_error("more than one L2CAP basic frame carries"));
+    }
+    Ok(())
+}
+
+/// The frame as the link carries it: its length, its channel, its payload.
+fn written(cid: u16, payload: &[u8]) -> Result<Vec<u8>> {
+    let length = u16::try_from(payload.len())
+        .map_err(|e| protocol_error(format!("more than one L2CAP basic frame carries: {e}")))?;
+    Ok([&length.to_le_bytes()[..], &cid.to_le_bytes(), payload].concat())
 }
 
 /// A command on the signaling channel.

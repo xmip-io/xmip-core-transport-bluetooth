@@ -56,6 +56,8 @@ pub(super) const ACL_LINK: u8 = 0x01;
 
 /// The name each controller gives: what a remote name request reads too.
 const NAME: &[u8] = b"Xmip virtual controller";
+/// The octets a name takes as HCI carries it.
+const NAME_OCTETS: usize = 248;
 
 /// An event of `code` with `parameters`.
 ///
@@ -85,11 +87,13 @@ pub(super) fn status(opcode: u16, status: u8) -> Vec<u8> {
     vec![EVENT, COMMAND_STATUS, 4, status, 1, low, high]
 }
 
-/// The name, as HCI carries it: 248 octets, zero-padded.
+/// The name, as HCI carries it: 248 octets, zero-padded, in one buffer of
+/// that size.
 #[must_use]
 pub(super) fn name() -> Vec<u8> {
-    let mut name = NAME.to_vec();
-    name.resize(248, 0);
+    let mut name = Vec::with_capacity(NAME_OCTETS);
+    name.extend_from_slice(NAME);
+    name.resize(NAME_OCTETS, 0);
     name
 }
 

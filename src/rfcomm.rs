@@ -22,6 +22,9 @@ const MAX_DLCI: u8 = 61;
 const EA_CR: u8 = 0x03;
 /// The poll/final bit in the control byte.
 const POLL_FINAL: u8 = 0x10;
+/// What a frame carries beside its information: the address and control
+/// bytes, two length octets at most, and the check sequence.
+const OVERHEAD: usize = 5;
 
 /// The control byte's meaning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,12 +81,7 @@ impl Frame {
     /// # Errors
     /// A DLCI over [`MAX_DLCI`], or information over [`MAX_FRAME`].
     pub fn new(dlci: u8, control: Control, information: &[u8]) -> Result<Self> {
-        if dlci > MAX_DLCI {
-            return Err(protocol_error("a DLCI over 61"));
-        }
-        if information.len() > MAX_FRAME {
-            return Err(protocol_error("more than one RFCOMM frame can say"));
-        }
+        framed(dlci, information)?;
         Ok(Self {
             dlci,
             control,
@@ -105,24 +103,7 @@ impl Frame {
     /// Information over [`MAX_FRAME`], which [`Frame::new`] refuses: a frame
     /// built around it.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let length = u16::try_from(self.information.len())
-            .ok()
-            .and_then(|length| length.checked_mul(2))
-            .ok_or_else(|| protocol_error("more than one RFCOMM frame can say"))?;
-        let opening = [(self.dlci << 2) | EA_CR, self.control.byte()];
-        // The length shifted past its extension bit, least significant
-        // octet first: one octet, the bit set, where seven bits hold it.
-        let head = match length.to_le_bytes() {
-            [low, 0] => [opening.as_slice(), &[low | 1]].concat(),
-            both => [opening, both].concat(),
-        };
-        let checked = if self.control == Control::Uih {
-            opening.as_slice()
-        } else {
-            head.as_slice()
-        };
-        let check = CRC_8_TS_27_010.checksum(checked);
-        Ok([head.as_slice(), &self.information, &[check]].concat())
+        written(self.dlci, self.control, &self.information)
     }
 
     /// Exactly one frame, its check sequence checked.
@@ -131,36 +112,105 @@ impl Frame {
     /// A frame cut off, a control byte RFCOMM does not use, a length the
     /// bytes do not match, or a check sequence that does not check.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let cut = || protocol_error("a frame cut off before its check sequence");
-        let Some((&opening, after)) = bytes.split_first_chunk::<2>() else {
-            return Err(cut());
-        };
-        let [address, byte] = opening;
-        let control = Control::from_byte(byte)?;
-        let (&first, after) = after.split_first().ok_or_else(cut)?;
-        let (length, at) = if first & 1 != 0 {
-            (usize::from(first >> 1), 3)
-        } else {
-            let &second = after.first().ok_or_else(cut)?;
-            (usize::from(first >> 1) | (usize::from(second) << 7), 4)
-        };
-        let (head, rest) = bytes.split_at_checked(at).ok_or_else(cut)?;
-        let (information, rest) = rest.split_at_checked(length).ok_or_else(cut)?;
-        let check = match *rest {
-            [check] => check,
-            [] => return Err(cut()),
-            _ => return Err(protocol_error("bytes after the check sequence")),
-        };
-        let checked = if control == Control::Uih {
-            opening.as_slice()
-        } else {
-            head
-        };
-        if CRC_8_TS_27_010.checksum(checked) != check {
-            return Err(protocol_error("a check sequence that does not check"));
-        }
-        Self::new(address >> 2, control, information)
+        let (dlci, control, information) = decoded(bytes)?;
+        Ok(Self {
+            dlci,
+            control,
+            information: information.to_vec(),
+        })
     }
+}
+
+/// The DLCI, control and information of exactly one frame, its check
+/// sequence checked as [`Frame::decode`] checks it, the information borrowed
+/// from `bytes`: what a frame that is read and not kept is.
+///
+/// # Errors
+/// A frame cut off, a control byte RFCOMM does not use, a length the bytes
+/// do not match, a check sequence that does not check, or a DLCI over
+/// [`MAX_DLCI`].
+pub fn decoded(bytes: &[u8]) -> Result<(u8, Control, &[u8])> {
+    let cut = || protocol_error("a frame cut off before its check sequence");
+    let Some((&opening, after)) = bytes.split_first_chunk::<2>() else {
+        return Err(cut());
+    };
+    let [address, byte] = opening;
+    let control = Control::from_byte(byte)?;
+    let (&first, after) = after.split_first().ok_or_else(cut)?;
+    let (length, at) = if first & 1 != 0 {
+        (usize::from(first >> 1), 3)
+    } else {
+        let &second = after.first().ok_or_else(cut)?;
+        (usize::from(first >> 1) | (usize::from(second) << 7), 4)
+    };
+    let (head, rest) = bytes.split_at_checked(at).ok_or_else(cut)?;
+    let (information, rest) = rest.split_at_checked(length).ok_or_else(cut)?;
+    let check = match *rest {
+        [check] => check,
+        [] => return Err(cut()),
+        _ => return Err(protocol_error("bytes after the check sequence")),
+    };
+    let checked = if control == Control::Uih {
+        opening.as_slice()
+    } else {
+        head
+    };
+    if CRC_8_TS_27_010.checksum(checked) != check {
+        return Err(protocol_error("a check sequence that does not check"));
+    }
+    let dlci = address >> 2;
+    framed(dlci, information)?;
+    Ok((dlci, control, information))
+}
+
+/// `information` on `dlci` as the L2CAP channel carries it, checked as
+/// [`Frame::new`] checks it and written once: a frame that is sent is not
+/// kept, so no [`Frame`] holds a copy of what it carries.
+///
+/// # Errors
+/// A DLCI over [`MAX_DLCI`], or information over [`MAX_FRAME`].
+pub fn encoded(dlci: u8, control: Control, information: &[u8]) -> Result<Vec<u8>> {
+    framed(dlci, information)?;
+    written(dlci, control, information)
+}
+
+/// Whether `dlci` and `information` make a frame: [`Frame::new`]'s checks.
+fn framed(dlci: u8, information: &[u8]) -> Result<()> {
+    if dlci > MAX_DLCI {
+        return Err(protocol_error("a DLCI over 61"));
+    }
+    if information.len() > MAX_FRAME {
+        return Err(protocol_error("more than one RFCOMM frame can say"));
+    }
+    Ok(())
+}
+
+/// The frame as the L2CAP channel carries it, written into one buffer: the
+/// address and control bytes, the length, the information and the check
+/// sequence.
+fn written(dlci: u8, control: Control, information: &[u8]) -> Result<Vec<u8>> {
+    let length = u16::try_from(information.len())
+        .ok()
+        .and_then(|length| length.checked_mul(2))
+        .ok_or_else(|| protocol_error("more than one RFCOMM frame can say"))?;
+    let opening = [(dlci << 2) | EA_CR, control.byte()];
+    let mut frame = Vec::with_capacity(information.len().saturating_add(OVERHEAD));
+    frame.extend_from_slice(&opening);
+    // The length shifted past its extension bit, least significant octet
+    // first: one octet, the bit set, where seven bits hold it.
+    match length.to_le_bytes() {
+        [low, 0] => frame.push(low | 1),
+        both => frame.extend_from_slice(&both),
+    }
+    let checked = if control == Control::Uih {
+        opening.as_slice()
+    } else {
+        frame.as_slice()
+    };
+    let check = CRC_8_TS_27_010.checksum(checked);
+    frame.extend_from_slice(information);
+    frame.push(check);
+    Ok(frame)
 }
 
 #[cfg(test)]

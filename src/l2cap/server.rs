@@ -5,7 +5,9 @@
 
 use transport::error::{Result, protocol_error};
 
-use super::{FIRST_DYNAMIC, Frame, PSM_NOT_SUPPORTED, RFCOMM_PSM, SIGNALING, SUCCESS, Signal};
+use super::{
+    FIRST_DYNAMIC, PSM_NOT_SUPPORTED, RFCOMM_PSM, SIGNALING, SUCCESS, Signal, decoded, encoded,
+};
 
 /// The server's side of one ACL link: it answers a peer's connection request
 /// to RFCOMM's PSM and its disconnection request on the signaling channel,
@@ -34,11 +36,11 @@ impl Server {
     /// A packet that is not a basic frame, a frame on a channel nobody
     /// opened, or a signal where none was due.
     pub fn handle(&mut self, packet: &[u8]) -> Result<Handled> {
-        let frame = Frame::decode(packet)?;
-        match frame.cid {
-            SIGNALING => self.signal(&Signal::decode(&frame.payload)?),
+        let (cid, payload) = decoded(packet)?;
+        match cid {
+            SIGNALING => self.signal(&Signal::decode(payload)?),
             FIRST_DYNAMIC if self.remote.is_some() => Ok(Handled {
-                sdu: Some(frame.payload),
+                sdu: Some(payload.to_vec()),
                 ..Handled::default()
             }),
             other => Err(protocol_error(format!(
@@ -88,7 +90,7 @@ impl Server {
             }
         };
         Ok(Handled {
-            answers: vec![Frame::new(SIGNALING, &answer.encode())?.encode()?],
+            answers: vec![encoded(SIGNALING, &answer.encode())?],
             sdu: None,
             closed,
         })
@@ -102,7 +104,7 @@ impl Server {
         let remote = self
             .remote
             .ok_or_else(|| protocol_error("an RFCOMM frame before the channel opened"))?;
-        Frame::new(remote, sdu)?.encode()
+        encoded(remote, sdu)
     }
 
     /// Whether a channel to RFCOMM is open.
@@ -115,6 +117,7 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::l2cap::Frame;
     use std::assert_matches;
 
     fn signal(signal: &Signal) -> Vec<u8> {

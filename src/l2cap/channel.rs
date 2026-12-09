@@ -11,7 +11,9 @@ use transport::TransportError;
 use transport::error::{Result, protocol_error};
 use transport::line::Line;
 
-use super::{FIRST_DYNAMIC, Frame, RFCOMM_PSM, SIGNALING, SUCCESS, Server, Signal};
+use super::{
+    FIRST_DYNAMIC, Frame, RFCOMM_PSM, SIGNALING, SUCCESS, Server, Signal, decoded, encoded,
+};
 use crate::link::Channel;
 
 /// The next packet on `radio` within `timeout`, which a peer owes.
@@ -23,8 +25,8 @@ fn answered(radio: &dyn Line, timeout: Duration) -> Result<Vec<u8>> {
 
 /// `signal` sent on `radio`, and the signal that answers it.
 fn signaled(radio: &dyn Line, signal: &Signal, timeout: Duration) -> Result<Signal> {
-    radio.transmit(&Frame::new(SIGNALING, &signal.encode())?.encode()?)?;
-    Signal::decode(&Frame::decode(&answered(radio, timeout)?)?.payload)
+    radio.transmit(&encoded(SIGNALING, &signal.encode())?)?;
+    Signal::decode(decoded(&answered(radio, timeout)?)?.1)
 }
 
 /// The channel a client opened to RFCOMM's PSM through the signaling, its
@@ -76,8 +78,7 @@ impl Opened {
 
 impl Channel for Opened {
     fn send(&mut self, sdu: &[u8]) -> Result<()> {
-        self.radio
-            .transmit(&Frame::new(self.remote, sdu)?.encode()?)
+        self.radio.transmit(&encoded(self.remote, sdu)?)
     }
 
     fn receive(&mut self) -> Result<Option<Vec<u8>>> {
