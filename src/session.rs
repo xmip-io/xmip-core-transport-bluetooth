@@ -106,10 +106,13 @@ pub fn served(channel: &mut dyn Channel) -> Result<Option<(u8, Vec<u8>)>> {
 /// nothing of it.
 ///
 /// # Errors
-/// A server that does not answer, closes the channel, refuses the link or
-/// answers something else, or a Stream that could not be read.
+/// A server channel over 30, a server that does not answer, closes the
+/// channel, refuses the link or answers something else, or a Stream that
+/// could not be read.
 pub fn sent(channel: &mut dyn Channel, server: u8, outgoing: &Outgoing<'_>) -> Result<()> {
-    let dlci = server << 1;
+    let dlci = server
+        .checked_mul(2)
+        .ok_or_else(|| protocol_error("a server channel over 30"))?;
     command(channel, 0, Control::Sabm)?;
     command(channel, dlci, Control::Sabm)?;
     outgoing.pieces(rfcomm::N1, |piece| {

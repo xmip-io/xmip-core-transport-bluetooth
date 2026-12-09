@@ -30,6 +30,7 @@ const BACKLOG: i32 = 8;
 /// A device reached through the kernel: the peer a Send Location connects
 /// to from `controller`, or the controller a Receive Location listens on,
 /// on `psm`.
+#[derive(Debug)]
 pub struct Kernel {
     device: Address,
     name: String,
@@ -157,13 +158,8 @@ impl Channel for Socket {
     fn send(&mut self, sdu: &[u8]) -> Result<()> {
         let sent = rustix::net::send(&self.socket, sdu, SendFlags::NOSIGNAL)
             .map_err(|errno| failed("sending on the channel", errno))?;
-        if sent == sdu.len() {
-            Ok(())
-        } else {
-            Err(TransportError::retryable(
-                "the channel took part of a frame",
-            ))
-        }
+        (sent == sdu.len())
+            .ok_or_else(|| TransportError::retryable("the channel took part of a frame"))
     }
 
     fn receive(&mut self) -> Result<Option<Vec<u8>>> {

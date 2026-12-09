@@ -14,6 +14,7 @@ use crate::address::Address;
 use crate::socket::Kernel;
 
 /// A transport listening on the second controller, and both controllers.
+#[derive(Debug)]
 pub struct Paired {
     server: BluetoothTransport,
     controllers: Controllers,

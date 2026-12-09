@@ -4,7 +4,12 @@
 //! `test/Unsafe.Test.ps1` lists it). Every call on the socket is rustix's
 //! own, and safe (`socket`); only the address handed to `bind` and
 //! `connect`, and the one `accept` hands back, are laid out here.
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "the kernel's `struct sockaddr_l2`, which rustix does not write, is handed to \
+              bind and connect and read back from accept here, the crate's one C boundary \
+              (ADR-0050)"
+)]
 
 use std::mem::size_of;
 
@@ -53,7 +58,8 @@ unsafe impl SocketAddrArg for L2capAddress {
         &self,
         f: impl FnOnce(*const SocketAddrOpaque, SocketAddrLen) -> R,
     ) -> R {
-        let size = SocketAddrLen::try_from(size_of::<SockaddrL2>()).unwrap_or(SocketAddrLen::MAX);
+        let size = SocketAddrLen::try_from(size_of::<SockaddrL2>())
+            .expect("a sockaddr_l2, fourteen bytes, should fit a socket address length");
         f((&raw const self.0).cast(), size)
     }
 }

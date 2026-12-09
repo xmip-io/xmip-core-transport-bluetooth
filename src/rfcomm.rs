@@ -100,15 +100,22 @@ impl Frame {
     }
 
     /// The frame as the L2CAP channel carries it.
+    ///
+    /// # Panics
+    /// Where its information is over [`MAX_FRAME`], which [`Frame::new`]
+    /// refuses: a frame built around it.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = vec![(self.dlci << 2) | EA_CR, self.control.byte()];
-        let length = self.information.len();
-        if length <= 127 {
-            out.push((u8::try_from(length).unwrap_or(u8::MAX) << 1) | 1);
-        } else {
-            out.push(u8::try_from(length & 0x7f).unwrap_or(0) << 1);
-            out.push(u8::try_from(length >> 7).unwrap_or(u8::MAX));
+        // The length shifted past its extension bit, least significant
+        // octet first: one octet, the bit set, where seven bits hold it.
+        let length = u16::try_from(self.information.len())
+            .ok()
+            .and_then(|length| length.checked_mul(2))
+            .expect("a frame should carry at most MAX_FRAME, as Frame::new holds it");
+        match length.to_le_bytes() {
+            [low, 0] => out.push(low | 1),
+            both => out.extend_from_slice(&both),
         }
         let checked = if self.control == Control::Uih {
             2

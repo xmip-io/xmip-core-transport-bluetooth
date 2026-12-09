@@ -1,40 +1,28 @@
-//! An ACL link Xmip's own L2CAP is spoken on (`l2cap`): the [`Radio`], the
-//! in-process one every test and every box with no controller drives
-//! ([`LoopbackRadio`]), the way can-bus drives its loopback bus, and the
-//! [`Link`] over any of them ([`OnRadio`]).
+//! An ACL link Xmip's own L2CAP is spoken on (`l2cap`): a radio, which is
+//! the capability's line (`transport::line::Line`) — where its packets go
+//! and come from — the in-process one every test and every box with no
+//! controller drives ([`LoopbackRadio`]), the way can-bus drives its
+//! loopback bus, and the [`Link`] over any of them ([`OnRadio`]). This crate
+//! declared a `Radio` trait of the line's shape for itself until 2026-12-09.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use transport::Waiting;
 use transport::error::Result;
+use transport::line::Line;
 use xcore::lock::Locked;
 
 use crate::l2cap::{self, Opened, Served};
 use crate::link::{Channel, Link, Peer};
 use crate::session::Session;
 
-/// Where packets go and come from: one ACL link.
-pub trait Radio: Send + Sync {
-    /// The radio's name, for the origin URI.
-    fn name(&self) -> &str;
-    /// Put a packet on the link.
-    ///
-    /// # Errors
-    /// Where the link refused it.
-    fn transmit(&self, packet: &[u8]) -> Result<()>;
-    /// The next packet, or `None` when nothing arrived within `timeout`.
-    ///
-    /// # Errors
-    /// Where the link could not be read.
-    fn receive(&self, timeout: Duration) -> Result<Option<Vec<u8>>>;
-}
-
 /// The server on an in-process link: what the client transmits, Xmip's
 /// L2CAP server and an RFCOMM session answer, and the answer is what the
 /// client receives next.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct LoopbackRadio {
     server: Mutex<l2cap::Server>,
     session: Mutex<Session>,
@@ -55,9 +43,9 @@ impl LoopbackRadio {
     }
 }
 
-impl Radio for LoopbackRadio {
-    fn name(&self) -> &'static str {
-        "loopback"
+impl Line for LoopbackRadio {
+    fn name(&self) -> String {
+        "loopback".to_string()
     }
 
     fn transmit(&self, packet: &[u8]) -> Result<()> {
@@ -83,24 +71,45 @@ impl Radio for LoopbackRadio {
     }
 }
 
-/// Xmip's own L2CAP on a [`Radio`]: a channel opened through its signaling,
+/// Xmip's own L2CAP on a radio: a channel opened through its signaling,
 /// and one a peer opened served as its signaling asks.
-pub struct OnRadio(pub Arc<dyn Radio>);
+pub struct OnRadio {
+    radio: Arc<dyn Line>,
+    /// The radio's name, read once: what the origin URI names it by.
+    name: String,
+}
+
+impl OnRadio {
+    /// Xmip's own L2CAP on `radio`.
+    #[must_use]
+    pub fn new(radio: Arc<dyn Line>) -> Self {
+        let name = radio.name();
+        Self { radio, name }
+    }
+}
+
+impl fmt::Debug for OnRadio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OnRadio")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
 
 impl Link for OnRadio {
     fn name(&self) -> &str {
-        self.0.name()
+        &self.name
     }
 
     fn open(&self, timeout: Duration) -> Result<Box<dyn Channel>> {
-        Ok(Box::new(Opened::open(Arc::clone(&self.0), timeout)?))
+        Ok(Box::new(Opened::open(Arc::clone(&self.radio), timeout)?))
     }
 
     fn accept(&self, timeout: Duration) -> Result<Option<(Peer, Box<dyn Channel>)>> {
-        let served = Served::accept(Arc::clone(&self.0), timeout)?;
+        let served = Served::accept(Arc::clone(&self.radio), timeout)?;
         Ok(served.map(|served| {
             let channel: Box<dyn Channel> = Box::new(served);
-            (Peer::Radio(self.0.name().to_string()), channel)
+            (Peer::Radio(self.name.clone()), channel)
         }))
     }
 

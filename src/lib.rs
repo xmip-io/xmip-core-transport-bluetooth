@@ -67,8 +67,10 @@ pub use address::Address;
 #[cfg(feature = "default")]
 pub use link::{Channel, Link, Peer};
 #[cfg(feature = "default")]
-pub use radio::{LoopbackRadio, OnRadio, Radio};
+pub use radio::{LoopbackRadio, OnRadio};
 
+#[cfg(feature = "default")]
+use std::fmt;
 #[cfg(feature = "default")]
 use std::sync::Arc;
 #[cfg(feature = "default")]
@@ -84,6 +86,8 @@ use transport::ArrivalIdentity;
 use transport::error::{Result, protocol_error};
 #[cfg(feature = "default")]
 use transport::held::Held;
+#[cfg(feature = "default")]
+use transport::line::Line;
 #[cfg(feature = "default")]
 use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 #[cfg(feature = "default")]
@@ -107,12 +111,24 @@ pub struct BluetoothTransport {
 }
 
 #[cfg(feature = "default")]
+impl fmt::Debug for BluetoothTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BluetoothTransport")
+            .field("link", &self.link.name())
+            .field("channel", &self.channel)
+            .field("timeout", &self.timeout)
+            .field("loopback", &self.loopback)
+            .finish()
+    }
+}
+
+#[cfg(feature = "default")]
 impl BluetoothTransport {
     /// On `radio`, Xmip's own L2CAP on it, sending to and serving server
     /// channel `channel`.
     #[must_use]
-    pub fn new(radio: Arc<dyn Radio>, channel: u8) -> Self {
-        Self::on(Arc::new(OnRadio(radio)), channel)
+    pub fn new(radio: Arc<dyn Line>, channel: u8) -> Self {
+        Self::on(Arc::new(OnRadio::new(radio)), channel)
     }
 
     /// On `link`, sending to and serving server channel `channel`.
@@ -224,7 +240,7 @@ impl BluetoothTransport {
     pub fn loopback() -> Self {
         let radio = Arc::new(LoopbackRadio::new());
         let mut transport =
-            Self::new(Arc::clone(&radio) as Arc<dyn Radio>, 3).timing_out_after(LOOPBACK_TIMEOUT);
+            Self::new(Arc::clone(&radio) as Arc<dyn Line>, 3).timing_out_after(LOOPBACK_TIMEOUT);
         transport.loopback = Some(radio);
         transport
     }
@@ -274,7 +290,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use transport::Configured;
-    use transport::payload::edge_payloads;
+    use transport::payload::{edge_payloads, patterned};
     use xcore::settings::Applies;
     use xcore::settings::Given;
 
@@ -307,12 +323,7 @@ mod tests {
     /// The shapes a protocol breaks on, as the System Tests list them.
     fn payloads() -> Vec<(&'static str, Vec<u8>)> {
         let mut payloads = edge_payloads();
-        payloads.extend([(
-            "a mebibyte",
-            (0..1u32 << 20)
-                .map(|n| u8::try_from(n * 31 % 256).unwrap_or(0))
-                .collect(),
-        )]);
+        payloads.extend([("a mebibyte", patterned(1 << 20))]);
         payloads
     }
 
@@ -364,9 +375,9 @@ mod tests {
             down: Mutex<VecDeque<Vec<u8>>>,
         }
         struct End(Arc<Air>, bool);
-        impl Radio for End {
-            fn name(&self) -> &'static str {
-                "air"
+        impl Line for End {
+            fn name(&self) -> String {
+                "air".to_string()
             }
             fn transmit(&self, packet: &[u8]) -> Result<()> {
                 let queue = if self.1 { &self.0.down } else { &self.0.up };

@@ -58,11 +58,9 @@ pub const NAME: &[u8] = b"Xmip virtual controller";
 /// An event of `code` with `parameters`.
 #[must_use]
 pub fn event(code: u8, parameters: &[u8]) -> Vec<u8> {
-    let mut packet = vec![
-        EVENT,
-        code,
-        u8::try_from(parameters.len()).unwrap_or(u8::MAX),
-    ];
+    let length = u8::try_from(parameters.len())
+        .expect("an event's parameters should be at most 255 bytes, as a remote name's are");
+    let mut packet = vec![EVENT, code, length];
     packet.extend_from_slice(parameters);
     packet
 }

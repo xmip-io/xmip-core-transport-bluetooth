@@ -22,6 +22,7 @@ pub const VHCI: &str = "/dev/vhci";
 
 /// Two controllers, what is known of them, and a wake for whoever waits on
 /// it.
+#[derive(Debug)]
 pub struct Air {
     pub ends: [End; 2],
     pub state: Mutex<State>,
@@ -30,12 +31,13 @@ pub struct Air {
 
 /// One controller: the driver's file the kernel speaks to it on, and the
 /// address drawn for it.
+#[derive(Debug)]
 pub struct End {
     file: File,
     pub address: Address,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct State {
     /// Each controller's index, `hci<index>`, once the kernel said it.
     pub index: [Option<u16>; 2],

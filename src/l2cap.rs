@@ -3,7 +3,8 @@
 //! channel 1 that opens and closes a connection-oriented channel to a
 //! protocol's PSM. RFCOMM listens on PSM 3.
 //!
-//! Over a [`crate::Radio`] it is a channel both ways (`channel`): the one a
+//! Over a radio (`transport::line::Line`) it is a channel both ways
+//! (`channel`): the one a
 //! client opens through the signaling ([`Opened`]), and the one a [`Server`]
 //! answers a peer's opening of ([`Served`]). The in-process radio runs the
 //! same [`Server`] as it is spoken to (`radio`).
@@ -61,9 +62,14 @@ impl Frame {
     }
 
     /// The frame as the link carries it.
+    ///
+    /// # Panics
+    /// Where its payload is over [`MAX_PAYLOAD`], which [`Frame::new`]
+    /// refuses: a frame built around it.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let length = u16::try_from(self.payload.len()).unwrap_or(u16::MAX);
+        let length = u16::try_from(self.payload.len())
+            .expect("a frame should carry at most MAX_PAYLOAD, as Frame::new holds it");
         let mut out = Vec::with_capacity(4 + self.payload.len());
         out.extend_from_slice(&length.to_le_bytes());
         out.extend_from_slice(&self.cid.to_le_bytes());
@@ -154,7 +160,11 @@ impl Signal {
                 vec![destination, source],
             ),
         };
-        let length = u16::try_from(words.len() * 2).unwrap_or(u16::MAX);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a signal carries at most four words, eight bytes"
+        )]
+        let length = (words.len() * 2) as u16;
         let mut out = vec![code, identifier];
         out.extend_from_slice(&length.to_le_bytes());
         for word in words {

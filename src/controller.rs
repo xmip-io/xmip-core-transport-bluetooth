@@ -40,6 +40,7 @@ use air::{Air, End, State, VHCI};
 
 /// Two virtual controllers and the air between them, carried by a thread
 /// each until they are dropped, which removes both.
+#[derive(Debug)]
 pub struct Controllers {
     air: Arc<Air>,
     stop: Option<PipeWriter>,
@@ -143,10 +144,17 @@ impl Controllers {
     }
 }
 
+/// Closing the stop pipe wakes both air threads, which return; each is
+/// joined, so the two controllers are gone once the value is.
 impl Drop for Controllers {
     fn drop(&mut self) {
         drop(self.stop.take());
         for thread in self.threads.drain(..) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "an air thread that panicked was told by the panic hook as it did, and \
+                          a drop does not fail; test support, never a production build"
+            )]
             let _ = thread.join();
         }
     }
