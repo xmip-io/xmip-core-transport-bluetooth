@@ -164,10 +164,6 @@ impl Frame {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "a test cuts and spoils the bytes it encoded, where a wrong index fails the test"
-)]
 mod tests {
     use super::*;
     use std::assert_matches;

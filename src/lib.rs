@@ -36,7 +36,10 @@
 //! with it.
 
 // It reads bytes a Party sent: L2CAP frames, signals and RFCOMM frames.
-#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 #[cfg(feature = "default")]
 pub mod address;
