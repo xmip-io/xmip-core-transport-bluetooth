@@ -36,10 +36,12 @@ use transport::error::{Result, TransportError, classify, protocol_error};
 use xcore::lock::Locked;
 
 use crate::address::Address;
-use air::{Air, End, State, VHCI};
+use air::{Air, End, Pair, Side, State, VHCI};
 
 /// Two virtual controllers and the air between them, carried by a thread
-/// each until they are dropped, which removes both.
+/// each until they are stopped, which removes both, or dropped, which tells
+/// both threads to.
+#[derive(Debug)]
 pub struct Controllers {
     air: Arc<Air>,
     stop: Option<PipeWriter>,
@@ -74,30 +76,33 @@ impl Controllers {
     /// air stopped.
     pub fn pair(within: Duration) -> Result<Self> {
         let air = Arc::new(Air {
-            ends: [End::made()?, End::made()?],
+            ends: Pair([End::made()?, End::made()?]),
             state: Mutex::default(),
             changed: Condvar::new(),
         });
         let (stopped, stop) = io::pipe().map_err(|error| classify("a pipe", &error))?;
-        let mut threads = Vec::new();
-        for end in 0..2 {
+        let mut threads = Vec::with_capacity(Side::BOTH.len());
+        for side in Side::BOTH {
             let stopped = stopped
                 .try_clone()
                 .map_err(|error| classify("a pipe", &error))?;
             let air = Arc::clone(&air);
-            threads.push(std::thread::spawn(move || air.carry(end, &stopped)));
+            threads.push(std::thread::spawn(move || air.carry(side, &stopped)));
         }
         let controllers = Self {
             air,
             stop: Some(stop),
             threads,
         };
-        let deadline = Instant::now() + within;
-        let powered = |state: &State| state.powered == [true; 2] && state.index[1].is_some();
+        let deadline = Instant::now()
+            .checked_add(within)
+            .ok_or_else(|| protocol_error(format!("{within:?} past what the clock holds")))?;
+        let powered =
+            |state: &State| state.powered == Pair([true; 2]) && state.index[Side::Second].is_some();
         let index = controllers.until(deadline, "bluetoothd powering both", powered)?;
         adapter(index, "Powered")?;
         adapter(index, "Discoverable")?;
-        let paged = |state: &State| state.scan[1] & hci::PAGE_SCAN != 0;
+        let paged = |state: &State| state.scan[Side::Second] & hci::PAGE_SCAN != 0;
         controllers.until(deadline, "the second answering a page", paged)?;
         Ok(controllers)
     }
@@ -105,13 +110,33 @@ impl Controllers {
     /// The first controller: where a near end connects from.
     #[must_use]
     pub fn near(&self) -> Address {
-        self.air.ends[0].address
+        self.air.ends[Side::First].address
     }
 
     /// The second controller, answering a page: where a far end listens.
     #[must_use]
     pub fn far(&self) -> Address {
-        self.air.ends[1].address
+        self.air.ends[Side::Second].address
+    }
+
+    /// Both air threads told to stop and joined: the two controllers are
+    /// gone once it returns.
+    ///
+    /// # Errors
+    /// Where an air thread panicked, saying why.
+    pub fn stop(mut self) -> Result<()> {
+        drop(self.stop.take());
+        for thread in std::mem::take(&mut self.threads) {
+            thread.join().map_err(|panic| {
+                let why = panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("a panic that says nothing");
+                protocol_error(format!("an air thread panicked: {why}"))
+            })?;
+        }
+        Ok(())
     }
 
     /// The second controller's index, once `done` holds of the air, before
@@ -123,14 +148,14 @@ impl Controllers {
                 return Err(protocol_error(format!("the air stopped: {failed}")));
             }
             if done(&state) {
-                return Ok(state.index[1].unwrap_or_default());
+                return Ok(state.index[Side::Second].unwrap_or_default());
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(TransportError::retryable(format!(
                     "{what} did not happen in time: powered {:?}, scan {:?}, commands \
                      unknown here {:04x?}",
-                    state.powered, state.scan, state.unknown
+                    state.powered.0, state.scan.0, state.unknown
                 )));
             }
             state = self
@@ -143,12 +168,12 @@ impl Controllers {
     }
 }
 
+/// Closing the stop pipe wakes both air threads, which return, and the two
+/// controllers go with the last of them. A drop neither waits nor fails:
+/// [`Controllers::stop`] joins them.
 impl Drop for Controllers {
     fn drop(&mut self) {
         drop(self.stop.take());
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
-        }
     }
 }
 
@@ -220,5 +245,6 @@ mod tests {
             "{}",
             refused.message
         );
+        controllers.stop().expect("both stopped");
     }
 }

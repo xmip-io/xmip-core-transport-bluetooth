@@ -3,7 +3,8 @@
 //! channel 1 that opens and closes a connection-oriented channel to a
 //! protocol's PSM. RFCOMM listens on PSM 3.
 //!
-//! Over a [`crate::Radio`] it is a channel both ways (`channel`): the one a
+//! Over a radio (`transport::line::Line`) it is a channel both ways
+//! (`channel`): the one a
 //! client opens through the signaling ([`Opened`]), and the one a [`Server`]
 //! answers a peer's opening of ([`Served`]). The in-process radio runs the
 //! same [`Server`] as it is spoken to (`radio`).
@@ -30,6 +31,10 @@ pub const SUCCESS: u16 = 0;
 /// Nobody listens on that PSM.
 pub const PSM_NOT_SUPPORTED: u16 = 2;
 
+/// A basic frame's length and channel, and a signal's code, identifier and
+/// length: four bytes each.
+const HEADER: usize = 4;
+
 const CONNECTION_REQUEST: u8 = 0x02;
 const CONNECTION_RESPONSE: u8 = 0x03;
 const DISCONNECTION_REQUEST: u8 = 0x06;
@@ -48,12 +53,7 @@ impl Frame {
     /// # Errors
     /// Channel 0, or a payload over [`MAX_PAYLOAD`].
     pub fn new(cid: u16, payload: &[u8]) -> Result<Self> {
-        if cid == 0 {
-            return Err(protocol_error("the null channel identifier"));
-        }
-        if payload.len() > MAX_PAYLOAD {
-            return Err(protocol_error("more than one L2CAP basic frame carries"));
-        }
+        framed(cid, payload)?;
         Ok(Self {
             cid,
             payload: payload.to_vec(),
@@ -61,14 +61,12 @@ impl Frame {
     }
 
     /// The frame as the link carries it.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let length = u16::try_from(self.payload.len()).unwrap_or(u16::MAX);
-        let mut out = Vec::with_capacity(4 + self.payload.len());
-        out.extend_from_slice(&length.to_le_bytes());
-        out.extend_from_slice(&self.cid.to_le_bytes());
-        out.extend_from_slice(&self.payload);
-        out
+    ///
+    /// # Errors
+    /// A payload over [`MAX_PAYLOAD`], which [`Frame::new`] refuses: a frame
+    /// built around it.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        written(self.cid, &self.payload)
     }
 
     /// Exactly one frame.
@@ -76,18 +74,66 @@ impl Frame {
     /// # Errors
     /// A frame cut off inside its header, or a length the bytes do not match.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let (head, payload) = bytes
-            .split_at_checked(4)
-            .ok_or_else(|| protocol_error("a frame cut off inside its header"))?;
-        let length = usize::from(u16::from_le_bytes([head[0], head[1]]));
-        if payload.len() != length {
-            return Err(protocol_error(format!(
-                "a length of {length} over {} bytes",
-                payload.len()
-            )));
-        }
-        Self::new(u16::from_le_bytes([head[2], head[3]]), payload)
+        let (cid, payload) = decoded(bytes)?;
+        Ok(Self {
+            cid,
+            payload: payload.to_vec(),
+        })
     }
+}
+
+/// The channel and payload of exactly one frame, checked as
+/// [`Frame::decode`] checks it, the payload borrowed from `bytes`: what a
+/// frame that is read and not kept is.
+///
+/// # Errors
+/// A frame cut off inside its header, a length the bytes do not match, or
+/// channel 0.
+pub fn decoded(bytes: &[u8]) -> Result<(u16, &[u8])> {
+    let Some((&[length_low, length_high, cid_low, cid_high], payload)) =
+        bytes.split_first_chunk::<HEADER>()
+    else {
+        return Err(protocol_error("a frame cut off inside its header"));
+    };
+    let length = usize::from(u16::from_le_bytes([length_low, length_high]));
+    if payload.len() != length {
+        return Err(protocol_error(format!(
+            "a length of {length} over {} bytes",
+            payload.len()
+        )));
+    }
+    let cid = u16::from_le_bytes([cid_low, cid_high]);
+    framed(cid, payload)?;
+    Ok((cid, payload))
+}
+
+/// `payload` on channel `cid` as the link carries it, checked as
+/// [`Frame::new`] checks it and written once: a frame that is sent is not
+/// kept, so no [`Frame`] holds a copy of what it carries.
+///
+/// # Errors
+/// Channel 0, or a payload over [`MAX_PAYLOAD`].
+pub fn encoded(cid: u16, payload: &[u8]) -> Result<Vec<u8>> {
+    framed(cid, payload)?;
+    written(cid, payload)
+}
+
+/// Whether `cid` and `payload` make a frame: [`Frame::new`]'s checks.
+fn framed(cid: u16, payload: &[u8]) -> Result<()> {
+    if cid == 0 {
+        return Err(protocol_error("the null channel identifier"));
+    }
+    if payload.len() > MAX_PAYLOAD {
+        return Err(protocol_error("more than one L2CAP basic frame carries"));
+    }
+    Ok(())
+}
+
+/// The frame as the link carries it: its length, its channel, its payload.
+fn written(cid: u16, payload: &[u8]) -> Result<Vec<u8>> {
+    let length = u16::try_from(payload.len())
+        .map_err(|e| protocol_error(format!("more than one L2CAP basic frame carries: {e}")))?;
+    Ok([&length.to_le_bytes()[..], &cid.to_le_bytes(), payload].concat())
 }
 
 /// A command on the signaling channel.
@@ -154,13 +200,13 @@ impl Signal {
                 vec![destination, source],
             ),
         };
-        let length = u16::try_from(words.len() * 2).unwrap_or(u16::MAX);
-        let mut out = vec![code, identifier];
-        out.extend_from_slice(&length.to_le_bytes());
-        for word in words {
-            out.extend_from_slice(&word.to_le_bytes());
-        }
-        out
+        let data: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a signal carries at most four words, eight bytes"
+        )]
+        let length = data.len() as u16;
+        [&[code, identifier][..], &length.to_le_bytes(), &data].concat()
     }
 
     /// The command at the start of a signaling payload.
@@ -168,16 +214,17 @@ impl Signal {
     /// # Errors
     /// A code this crate does not signal, or data shorter than the code needs.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let (head, data) = bytes
-            .split_at_checked(4)
-            .ok_or_else(|| protocol_error("a signal cut off inside its header"))?;
-        let identifier = head[1];
+        let Some((&[code, identifier, _, _], data)) = bytes.split_first_chunk::<HEADER>() else {
+            return Err(protocol_error("a signal cut off inside its header"));
+        };
+        let (pairs, _) = data.as_chunks::<2>();
         let word = |at: usize| -> Result<u16> {
-            data.get(at * 2..at * 2 + 2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            pairs
+                .get(at)
+                .map(|&pair| u16::from_le_bytes(pair))
                 .ok_or_else(|| protocol_error("a signal shorter than its code needs"))
         };
-        match head[0] {
+        match code {
             CONNECTION_REQUEST => Ok(Self::ConnectionRequest {
                 identifier,
                 psm: word(0)?,
@@ -209,18 +256,24 @@ impl Signal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_basic_frame_is_length_channel_and_payload_little_endian() {
         let frame = Frame::new(0x0040, b"hello").expect("frame");
-        let bytes = frame.encode();
-        assert_eq!(&bytes[..4], &[5, 0, 0x40, 0]);
+        let bytes = frame.encode().expect("encoded");
+        assert_eq!(bytes.first_chunk(), Some(&[5, 0, 0x40, 0]));
         assert_eq!(Frame::decode(&bytes).expect("decode"), frame);
-        assert!(Frame::decode(&bytes[..3]).is_err(), "cut off");
-        assert!(Frame::decode(&bytes[..8]).is_err(), "length mismatch");
-        assert!(Frame::new(0, b"").is_err(), "null identifier");
-        assert!(Frame::new(1, &vec![0; MAX_PAYLOAD + 1]).is_err());
-        assert!(Frame::new(1, &vec![0; MAX_PAYLOAD]).is_ok());
+        assert_matches!(Frame::decode(&bytes[..3]), Err(_), "cut off");
+        assert_matches!(Frame::decode(&bytes[..8]), Err(_), "length mismatch");
+        assert_matches!(Frame::new(0, b""), Err(_), "null identifier");
+        assert_matches!(Frame::new(1, &vec![0; MAX_PAYLOAD + 1]), Err(_));
+        assert_matches!(Frame::new(1, &vec![0; MAX_PAYLOAD]), Ok(_));
+        let built = Frame {
+            cid: 1,
+            payload: vec![0; MAX_PAYLOAD + 1],
+        };
+        assert_matches!(built.encode(), Err(_), "a frame built around new");
     }
 
     #[test]
@@ -251,8 +304,9 @@ mod tests {
         for signal in signals {
             let bytes = signal.encode();
             assert_eq!(Signal::decode(&bytes).expect("decode"), signal);
-            assert!(
-                Signal::decode(&bytes[..5]).is_err(),
+            assert_matches!(
+                Signal::decode(&bytes[..5]),
+                Err(_),
                 "cut inside the first word"
             );
         }
@@ -265,7 +319,7 @@ mod tests {
             .encode(),
             [0x02, 0x01, 0x04, 0x00, 0x03, 0x00, 0x40, 0x00]
         );
-        assert!(Signal::decode(&[0x01, 0, 0, 0]).is_err(), "command reject");
-        assert!(Signal::decode(&[0x02]).is_err(), "cut off");
+        assert_matches!(Signal::decode(&[0x01, 0, 0, 0]), Err(_), "command reject");
+        assert_matches!(Signal::decode(&[0x02]), Err(_), "cut off");
     }
 }

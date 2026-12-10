@@ -22,13 +22,13 @@ impl Configured for BluetoothTransport {
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         let channel = u8::try_from(settings.integer("channel"))
-            .map_err(|_| protocol_error("a server channel over 30"))?;
+            .map_err(|e| protocol_error(format!("a server channel outside 1 to 30: {e}")))?;
         let link: Arc<dyn Link> = match address {
-            "loopback" => Arc::new(OnRadio(Arc::new(LoopbackRadio::new()))),
+            "loopback" => Arc::new(OnRadio::new(Arc::new(LoopbackRadio::new()))),
             device => {
-                let device = Address::parse(device).map_err(|_| {
+                let device = Address::parse(device).map_err(|e| {
                     protocol_error(format!(
-                        "{device:?} is neither `loopback` nor a device address"
+                        "{device:?} is neither `loopback` nor a device address: {e}"
                     ))
                 })?;
                 let psm = psm(settings.integer("psm"))?;
@@ -59,9 +59,9 @@ fn psm(psm: i64) -> Result<u16> {
 /// `device` reached through the kernel's L2CAP sockets on `psm`, from
 /// `controller` where one is named.
 #[cfg(target_os = "linux")]
-#[allow(
+#[expect(
     clippy::unnecessary_wraps,
-    reason = "a build with no L2CAP socket refuses it"
+    reason = "one signature with the build that has no L2CAP sockets, which refuses here"
 )]
 fn kernel(device: Address, psm: u16, controller: Option<Address>) -> Result<Arc<dyn Link>> {
     Ok(Arc::new(crate::socket::Kernel::new(
@@ -94,7 +94,7 @@ mod tests {
             assert_eq!(built.origin(5), "bt://02:00:00:00:00:02/5");
             assert!(!built.waiting().polled(), "an accept waits");
         } else {
-            let refused = built.err().expect("Linux's alone");
+            let refused = built.expect_err("Linux's alone");
             assert!(
                 refused.message.contains("Linux alone"),
                 "{}",

@@ -43,37 +43,35 @@ impl Session {
     /// # Errors
     /// A frame RFCOMM cannot read.
     pub fn answer(&mut self, sdu: &[u8]) -> Result<Answered> {
-        let frame = rfcomm::Frame::decode(sdu)?;
+        let (dlci, control, information) = rfcomm::decoded(sdu)?;
         let mut answered = Answered::default();
-        let control = match frame.control {
-            Control::Sabm if frame.dlci == 0 => {
+        let control = match control {
+            Control::Sabm if dlci == 0 => {
                 self.multiplexer = true;
                 Control::Ua
             }
             Control::Sabm if self.multiplexer && self.open.is_none() => {
-                self.open = Some(frame.dlci);
+                self.open = Some(dlci);
                 self.information.clear();
                 Control::Ua
             }
-            Control::Uih if self.open == Some(frame.dlci) => {
-                self.information.extend_from_slice(&frame.information);
+            Control::Uih if self.open == Some(dlci) => {
+                self.information.extend_from_slice(information);
                 return Ok(answered);
             }
-            Control::Disc if self.open == Some(frame.dlci) => {
+            Control::Disc if self.open == Some(dlci) => {
                 self.open = None;
-                answered.complete = Some((frame.dlci, std::mem::take(&mut self.information)));
+                answered.complete = Some((dlci, std::mem::take(&mut self.information)));
                 Control::Ua
             }
-            Control::Disc if frame.dlci == 0 => {
+            Control::Disc if dlci == 0 => {
                 self.multiplexer = false;
                 Control::Ua
             }
             Control::Sabm | Control::Uih | Control::Disc => Control::Dm,
             Control::Ua | Control::Dm => return Ok(answered),
         };
-        answered
-            .answers
-            .push(rfcomm::Frame::command(frame.dlci, control)?.encode());
+        answered.answers.push(rfcomm::encoded(dlci, control, &[])?);
         Ok(answered)
     }
 }
@@ -106,17 +104,20 @@ pub fn served(channel: &mut dyn Channel) -> Result<Option<(u8, Vec<u8>)>> {
 /// nothing of it.
 ///
 /// # Errors
-/// A server that does not answer, closes the channel, refuses the link or
-/// answers something else, or a Stream that could not be read.
+/// A server channel over 30, a server that does not answer, closes the
+/// channel, refuses the link or answers something else, or a Stream that
+/// could not be read.
 pub fn sent(channel: &mut dyn Channel, server: u8, outgoing: &Outgoing<'_>) -> Result<()> {
-    let dlci = server << 1;
+    let dlci = server
+        .checked_mul(2)
+        .ok_or_else(|| protocol_error("a server channel over 30"))?;
     command(channel, 0, Control::Sabm)?;
     command(channel, dlci, Control::Sabm)?;
     outgoing.pieces(rfcomm::N1, |piece| {
         if piece.is_empty() {
             return Ok(());
         }
-        channel.send(&rfcomm::Frame::new(dlci, Control::Uih, piece)?.encode())
+        channel.send(&rfcomm::encoded(dlci, Control::Uih, piece)?)
     })?;
     command(channel, dlci, Control::Disc)?;
     command(channel, 0, Control::Disc)
@@ -124,11 +125,11 @@ pub fn sent(channel: &mut dyn Channel, server: u8, outgoing: &Outgoing<'_>) -> R
 
 /// `control` on `dlci`, answered with UA.
 fn command(channel: &mut dyn Channel, dlci: u8, control: Control) -> Result<()> {
-    channel.send(&rfcomm::Frame::command(dlci, control)?.encode())?;
+    channel.send(&rfcomm::encoded(dlci, control, &[])?)?;
     let answer = channel
         .receive()?
         .ok_or_else(|| TransportError::retryable("the peer closed the channel"))?;
-    match rfcomm::Frame::decode(&answer)?.control {
+    match rfcomm::decoded(&answer)?.1 {
         Control::Ua => Ok(()),
         Control::Dm => Err(protocol_error(format!("DLCI {dlci} is not open to us"))),
         other => Err(protocol_error(format!("{other:?} where UA was due"))),
@@ -138,18 +139,20 @@ fn command(channel: &mut dyn Channel, dlci: u8, control: Control) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::collections::VecDeque;
 
     fn frame(dlci: u8, control: Control, information: &[u8]) -> Vec<u8> {
         rfcomm::Frame::new(dlci, control, information)
+            .and_then(|frame| frame.encode())
             .expect("frame")
-            .encode()
     }
 
     fn answered(answered: &Answered) -> Control {
-        rfcomm::Frame::decode(&answered.answers[0])
-            .expect("rfcomm")
-            .control
+        let [answer] = answered.answers.as_slice() else {
+            panic!("one answer, not {:?}", answered.answers);
+        };
+        rfcomm::Frame::decode(answer).expect("rfcomm").control
     }
 
     #[test]
@@ -177,7 +180,7 @@ mod tests {
         assert_eq!(answered(&early), Control::Dm, "multiplexer not up");
         let data = session.answer(&frame(2, Control::Uih, b"x")).expect("data");
         assert_eq!(answered(&data), Control::Dm, "link not open");
-        assert!(session.answer(&[0x0b]).is_err(), "not a frame");
+        assert_matches!(session.answer(&[0x0b]), Err(_), "not a frame");
     }
 
     /// A channel whose server is a session in this process.
@@ -187,7 +190,9 @@ mod tests {
         fn send(&mut self, sdu: &[u8]) -> Result<()> {
             let answered = self.0.answer(sdu)?;
             self.1.extend(answered.answers);
-            self.2 = answered.complete.or(self.2.take());
+            if answered.complete.is_some() {
+                self.2 = answered.complete;
+            }
             Ok(())
         }
         fn receive(&mut self) -> Result<Option<Vec<u8>>> {

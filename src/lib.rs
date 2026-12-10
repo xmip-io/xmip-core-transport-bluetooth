@@ -35,6 +35,12 @@
 //! takes unless it says, `TIMEOUT`, and its PSM, `PSM`, are declared there
 //! with it.
 
+// It reads bytes a Party sent: L2CAP frames, signals and RFCOMM frames.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
+
 #[cfg(feature = "default")]
 pub mod address;
 #[cfg(feature = "default")]
@@ -67,8 +73,10 @@ pub use address::Address;
 #[cfg(feature = "default")]
 pub use link::{Channel, Link, Peer};
 #[cfg(feature = "default")]
-pub use radio::{LoopbackRadio, OnRadio, Radio};
+pub use radio::{LoopbackRadio, OnRadio};
 
+#[cfg(feature = "default")]
+use std::fmt;
 #[cfg(feature = "default")]
 use std::sync::Arc;
 #[cfg(feature = "default")]
@@ -84,6 +92,8 @@ use transport::ArrivalIdentity;
 use transport::error::{Result, protocol_error};
 #[cfg(feature = "default")]
 use transport::held::Held;
+#[cfg(feature = "default")]
+use transport::line::Line;
 #[cfg(feature = "default")]
 use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 #[cfg(feature = "default")]
@@ -107,12 +117,24 @@ pub struct BluetoothTransport {
 }
 
 #[cfg(feature = "default")]
+impl fmt::Debug for BluetoothTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BluetoothTransport")
+            .field("link", &self.link.name())
+            .field("channel", &self.channel)
+            .field("timeout", &self.timeout)
+            .field("loopback", &self.loopback)
+            .finish()
+    }
+}
+
+#[cfg(feature = "default")]
 impl BluetoothTransport {
     /// On `radio`, Xmip's own L2CAP on it, sending to and serving server
     /// channel `channel`.
     #[must_use]
-    pub fn new(radio: Arc<dyn Radio>, channel: u8) -> Self {
-        Self::on(Arc::new(OnRadio(radio)), channel)
+    pub fn new(radio: Arc<dyn Line>, channel: u8) -> Self {
+        Self::on(Arc::new(OnRadio::new(radio)), channel)
     }
 
     /// On `link`, sending to and serving server channel `channel`.
@@ -164,7 +186,7 @@ impl BluetoothTransport {
                 Acknowledgement::at_most_once(AT_MOST_ONCE),
             );
             match peer {
-                Peer::Device(address) => arrived.from_peer_mac(&address),
+                Peer::Device(address) => arrived.observing_peer_mac(&address),
                 Peer::Radio(_) => arrived,
             }
         }))
@@ -224,7 +246,7 @@ impl BluetoothTransport {
     pub fn loopback() -> Self {
         let radio = Arc::new(LoopbackRadio::new());
         let mut transport =
-            Self::new(Arc::clone(&radio) as Arc<dyn Radio>, 3).timing_out_after(LOOPBACK_TIMEOUT);
+            Self::new(Arc::clone(&radio) as Arc<dyn Line>, 3).timing_out_after(LOOPBACK_TIMEOUT);
         transport.loopback = Some(radio);
         transport
     }
@@ -271,10 +293,12 @@ impl Loopback for BluetoothTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use transport::Configured;
-    use transport::payload::edge_payloads;
+    use transport::payload::{edge_payloads, patterned};
+    use xcore::lock::Locked;
     use xcore::settings::Applies;
     use xcore::settings::{Given, given};
 
@@ -304,12 +328,7 @@ mod tests {
     /// The shapes a protocol breaks on, as the System Tests list them.
     fn payloads() -> Vec<(&'static str, Vec<u8>)> {
         let mut payloads = edge_payloads();
-        payloads.extend([(
-            "a mebibyte",
-            (0..1u32 << 20)
-                .map(|n| u8::try_from(n * 31 % 256).unwrap_or(0))
-                .collect(),
-        )]);
+        payloads.extend([("a mebibyte", patterned(1 << 20))]);
         payloads
     }
 
@@ -319,8 +338,8 @@ mod tests {
         let arrived = loopback.round(b"scan 4006381333931").expect("round");
         assert_eq!(arrived.bytes, b"scan 4006381333931");
         assert_eq!(arrived.origin_uri, "bt://loopback/3");
-        assert!(loopback.ceiling().is_none());
-        assert!(loopback.refuses(b"anything").is_none());
+        assert_matches!(loopback.ceiling(), None);
+        assert_matches!(loopback.refuses(b"anything"), None);
         assert_eq!(loopback.name(), "bluetooth");
         assert!(loopback.directions().receives() && loopback.directions().sends());
         assert!(loopback.claims().is_none());
@@ -343,11 +362,11 @@ mod tests {
         loopback.send("bt://loopback/7", b"seven").expect("sending");
         let radio = loopback.loopback.as_ref().expect("loopback");
         assert_eq!(radio.take(), Some((14, b"seven".to_vec())));
-        assert!(loopback.send("bt://loopback/31", b"x").is_err());
-        assert!(loopback.send("bt://loopback/zero", b"x").is_err());
-        let error = loopback.round(b"").err();
-        assert!(
-            error.is_none(),
+        assert_matches!(loopback.send("bt://loopback/31", b"x"), Err(_));
+        assert_matches!(loopback.send("bt://loopback/zero", b"x"), Err(_));
+        assert_matches!(
+            loopback.round(b""),
+            Ok(_),
             "an empty Stream is a link with no UIH frames"
         );
     }
@@ -361,20 +380,21 @@ mod tests {
             down: Mutex<VecDeque<Vec<u8>>>,
         }
         struct End(Arc<Air>, bool);
-        impl Radio for End {
-            fn name(&self) -> &'static str {
-                "air"
+        impl Line for End {
+            fn name(&self) -> String {
+                "air".to_string()
             }
             fn transmit(&self, packet: &[u8]) -> Result<()> {
                 let queue = if self.1 { &self.0.down } else { &self.0.up };
-                queue.lock().expect("lock").push_back(packet.to_vec());
+                queue.locked().push_back(packet.to_vec());
                 Ok(())
             }
             fn receive(&self, timeout: Duration) -> Result<Option<Vec<u8>>> {
                 let queue = if self.1 { &self.0.up } else { &self.0.down };
                 let deadline = std::time::Instant::now() + timeout;
                 loop {
-                    if let Some(packet) = queue.lock().expect("lock").pop_front() {
+                    let packet = queue.locked().pop_front();
+                    if let Some(packet) = packet {
                         return Ok(Some(packet));
                     }
                     if std::time::Instant::now() > deadline {

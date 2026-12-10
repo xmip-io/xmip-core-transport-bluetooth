@@ -4,9 +4,12 @@
 //! `test/Unsafe.Test.ps1` lists it). Every call on the socket is rustix's
 //! own, and safe (`socket`); only the address handed to `bind` and
 //! `connect`, and the one `accept` hands back, are laid out here.
-#![allow(unsafe_code)]
-
-use std::mem::size_of;
+#![expect(
+    unsafe_code,
+    reason = "the kernel's `struct sockaddr_l2`, which rustix does not write, is handed to \
+              bind and connect and read back from accept here, the crate's one C boundary \
+              (ADR-0050)"
+)]
 
 use rustix::net::addr::{SocketAddrArg, SocketAddrLen, SocketAddrOpaque};
 use rustix::net::{AddressFamily, SocketAddrAny};
@@ -26,12 +29,20 @@ struct SockaddrL2 {
     bdaddr_type: u8,
 }
 
+/// A `sockaddr_l2`'s size as a socket address length: fourteen bytes.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "fourteen bytes fit every socket address length; the assertion below holds it"
+)]
+const SOCKADDR_L2_LEN: SocketAddrLen = size_of::<SockaddrL2>() as SocketAddrLen;
+const _: () = assert!(SOCKADDR_L2_LEN as usize == size_of::<SockaddrL2>());
+
 /// Where an L2CAP socket binds or connects: a device, and a PSM, 0 for
 /// whichever the kernel picks.
-pub struct L2capAddress(SockaddrL2);
+pub(crate) struct L2capAddress(SockaddrL2);
 
 impl L2capAddress {
-    pub fn new(device: Address, psm: u16) -> Self {
+    pub(crate) fn new(device: Address, psm: u16) -> Self {
         Self(SockaddrL2 {
             family: AddressFamily::BLUETOOTH.as_raw(),
             psm: psm.to_le(),
@@ -53,14 +64,13 @@ unsafe impl SocketAddrArg for L2capAddress {
         &self,
         f: impl FnOnce(*const SocketAddrOpaque, SocketAddrLen) -> R,
     ) -> R {
-        let size = SocketAddrLen::try_from(size_of::<SockaddrL2>()).unwrap_or(SocketAddrLen::MAX);
-        f((&raw const self.0).cast(), size)
+        f((&raw const self.0).cast(), SOCKADDR_L2_LEN)
     }
 }
 
 /// The device `address` names, the `sockaddr_l2` the kernel handed back
 /// with a channel it accepted; `None` where it is no L2CAP address.
-pub fn device_of(address: &SocketAddrAny) -> Option<Address> {
+pub(crate) fn device_of(address: &SocketAddrAny) -> Option<Address> {
     let whole = usize::try_from(address.addr_len()).ok()? >= size_of::<SockaddrL2>();
     if address.address_family() != AddressFamily::BLUETOOTH || !whole {
         return None;

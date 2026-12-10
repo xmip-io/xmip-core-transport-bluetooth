@@ -5,8 +5,9 @@
 //! (`session`).
 //!
 //! Two links are written. Xmip's own L2CAP on an ACL link, its basic frame
-//! and its signaling (`l2cap`), over a [`crate::Radio`]: the in-process radio
-//! speaks it ([`crate::OnRadio`]). And the kernel's L2CAP sockets on Linux
+//! and its signaling (`l2cap`), over a radio (`transport::line::Line`): the
+//! in-process radio speaks it ([`crate::OnRadio`]). And the kernel's L2CAP
+//! sockets on Linux
 //! (`socket`), which reach a controller with no privilege: the kernel opens
 //! the ACL link and the channel, and hands each SDU whole.
 
