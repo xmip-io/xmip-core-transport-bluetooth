@@ -85,7 +85,7 @@ pub fn served(channel: &mut dyn Channel) -> Result<Option<(u8, Vec<u8>)>> {
     let mut session = Session::new();
     let mut taken = None;
     while let Some(sdu) = channel.receive()? {
-        let answered = session.answer(&sdu)?;
+        let answered = transport::turned::frame(session.answer(&sdu))?;
         for answer in &answered.answers {
             channel.send(answer)?;
         }
