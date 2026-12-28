@@ -24,6 +24,12 @@ use crate::system::{L2capAddress, device_of};
 /// L2CAP's default MTU. Every RFCOMM frame Xmip writes is shorter.
 const MTU: usize = 672;
 
+/// What a channel holds unread, a fixed size and not the machine's default:
+/// the kernel drops an SDU that finds it full. It holds the frames a session
+/// grants (`flow::WINDOW`) several times over, each under 1 KiB as the kernel
+/// counts it.
+const UNREAD: usize = 128 * 1024;
+
 /// How many channels a listener holds that no receive took yet.
 const BACKLOG: i32 = 8;
 
@@ -146,8 +152,11 @@ struct Socket {
 }
 
 impl Socket {
-    /// `socket`, each send bounded by `timeout` as each receive is.
+    /// `socket`, each send bounded by `timeout` as each receive is, holding
+    /// [`UNREAD`] bytes unread.
     fn settled(socket: OwnedFd, timeout: Duration) -> Result<Self> {
+        rustix::net::sockopt::set_socket_recv_buffer_size(&socket, UNREAD)
+            .map_err(|errno| failed("sizing what the channel holds", errno))?;
         rustix::net::sockopt::set_socket_timeout(&socket, Timeout::Send, Some(timeout))
             .map_err(|errno| failed("bounding the channel's sends", errno))?;
         Ok(Self { socket, timeout })

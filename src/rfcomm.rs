@@ -2,7 +2,9 @@
 //! the data link connection, a control byte, one or two length bytes, the
 //! information and a frame check sequence. DLCI 0 is the multiplexer's
 //! control channel; a server channel `n` is DLCI `2n` seen from the side
-//! that started the multiplexer.
+//! that started the multiplexer. A UIH frame on a data link whose control
+//! byte has the poll/final bit set carries a credit octet before its
+//! information, which its length does not count (`flow`).
 //!
 //! The frame check sequence is TS 27.010's CRC-8, codec's: over the address
 //! and control bytes of a UIH frame, and the length bytes too of any other.
@@ -23,8 +25,8 @@ const EA_CR: u8 = 0x03;
 /// The poll/final bit in the control byte.
 const POLL_FINAL: u8 = 0x10;
 /// What a frame carries beside its information: the address and control
-/// bytes, two length octets at most, and the check sequence.
-const OVERHEAD: usize = 5;
+/// bytes, two length octets at most, a credit octet and the check sequence.
+const OVERHEAD: usize = 6;
 
 /// The control byte's meaning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +73,18 @@ impl Control {
 pub struct Frame {
     pub dlci: u8,
     pub control: Control,
+    /// The frames its sender grants the other end, on a UIH frame alone.
+    pub credits: Option<u8>,
     pub information: Vec<u8>,
+}
+
+/// One frame as it is read and not kept, its information borrowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Decoded<'a> {
+    pub dlci: u8,
+    pub control: Control,
+    pub credits: Option<u8>,
+    pub information: &'a [u8],
 }
 
 impl Frame {
@@ -85,6 +98,7 @@ impl Frame {
         Ok(Self {
             dlci,
             control,
+            credits: None,
             information: information.to_vec(),
         })
     }
@@ -103,7 +117,7 @@ impl Frame {
     /// Information over [`MAX_FRAME`], which [`Frame::new`] refuses: a frame
     /// built around it.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        written(self.dlci, self.control, &self.information)
+        written(self.dlci, self.control, self.credits, &self.information)
     }
 
     /// Exactly one frame, its check sequence checked.
@@ -112,24 +126,29 @@ impl Frame {
     /// A frame cut off, a control byte RFCOMM does not use, a length the
     /// bytes do not match, or a check sequence that does not check.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let (dlci, control, information) = decoded(bytes)?;
+        let Decoded {
+            dlci,
+            control,
+            credits,
+            information,
+        } = decoded(bytes)?;
         Ok(Self {
             dlci,
             control,
+            credits,
             information: information.to_vec(),
         })
     }
 }
 
-/// The DLCI, control and information of exactly one frame, its check
-/// sequence checked as [`Frame::decode`] checks it, the information borrowed
-/// from `bytes`: what a frame that is read and not kept is.
+/// Exactly one frame, its check sequence checked as [`Frame::decode`] checks
+/// it, the information borrowed from `bytes`.
 ///
 /// # Errors
 /// A frame cut off, a control byte RFCOMM does not use, a length the bytes
 /// do not match, a check sequence that does not check, or a DLCI over
 /// [`MAX_DLCI`].
-pub fn decoded(bytes: &[u8]) -> Result<(u8, Control, &[u8])> {
+pub fn decoded(bytes: &[u8]) -> Result<Decoded<'_>> {
     let cut = || protocol_error("a frame cut off before its check sequence");
     let Some((&opening, after)) = bytes.split_first_chunk::<2>() else {
         return Err(cut());
@@ -144,6 +163,14 @@ pub fn decoded(bytes: &[u8]) -> Result<(u8, Control, &[u8])> {
         (usize::from(first >> 1) | (usize::from(second) << 7), 4)
     };
     let (head, rest) = bytes.split_at_checked(at).ok_or_else(cut)?;
+    let dlci = address >> 2;
+    let granting = control == Control::Uih && dlci != 0 && byte & POLL_FINAL != 0;
+    let (credits, rest) = if granting {
+        let (&credits, rest) = rest.split_first().ok_or_else(cut)?;
+        (Some(credits), rest)
+    } else {
+        (None, rest)
+    };
     let (information, rest) = rest.split_at_checked(length).ok_or_else(cut)?;
     let check = match *rest {
         [check] => check,
@@ -158,9 +185,13 @@ pub fn decoded(bytes: &[u8]) -> Result<(u8, Control, &[u8])> {
     if CRC_8_TS_27_010.checksum(checked) != check {
         return Err(protocol_error("a check sequence that does not check"));
     }
-    let dlci = address >> 2;
     framed(dlci, information)?;
-    Ok((dlci, control, information))
+    Ok(Decoded {
+        dlci,
+        control,
+        credits,
+        information,
+    })
 }
 
 /// `information` on `dlci` as the L2CAP channel carries it, checked as
@@ -171,7 +202,17 @@ pub fn decoded(bytes: &[u8]) -> Result<(u8, Control, &[u8])> {
 /// A DLCI over [`MAX_DLCI`], or information over [`MAX_FRAME`].
 pub fn encoded(dlci: u8, control: Control, information: &[u8]) -> Result<Vec<u8>> {
     framed(dlci, information)?;
-    written(dlci, control, information)
+    written(dlci, control, None, information)
+}
+
+/// A frame on `dlci` that grants the other end `credits` more frames and
+/// carries nothing else.
+///
+/// # Errors
+/// A DLCI over [`MAX_DLCI`].
+pub fn granting(dlci: u8, credits: u8) -> Result<Vec<u8>> {
+    framed(dlci, &[])?;
+    written(dlci, Control::Uih, Some(credits), &[])
 }
 
 /// Whether `dlci` and `information` make a frame: [`Frame::new`]'s checks.
@@ -186,14 +227,15 @@ fn framed(dlci: u8, information: &[u8]) -> Result<()> {
 }
 
 /// The frame as the L2CAP channel carries it, written into one buffer: the
-/// address and control bytes, the length, the information and the check
-/// sequence.
-fn written(dlci: u8, control: Control, information: &[u8]) -> Result<Vec<u8>> {
+/// address and control bytes, the length, the credits it grants, the
+/// information and the check sequence.
+fn written(dlci: u8, control: Control, credits: Option<u8>, information: &[u8]) -> Result<Vec<u8>> {
     let length = u16::try_from(information.len())
         .ok()
         .and_then(|length| length.checked_mul(2))
         .ok_or_else(|| protocol_error("more than one RFCOMM frame can say"))?;
-    let opening = [(dlci << 2) | EA_CR, control.byte()];
+    let poll = credits.map_or(0, |_| POLL_FINAL);
+    let opening = [(dlci << 2) | EA_CR, control.byte() | poll];
     let mut frame = Vec::with_capacity(information.len().saturating_add(OVERHEAD));
     frame.extend_from_slice(&opening);
     // The length shifted past its extension bit, least significant octet
@@ -208,6 +250,7 @@ fn written(dlci: u8, control: Control, information: &[u8]) -> Result<Vec<u8>> {
         frame.as_slice()
     };
     let check = CRC_8_TS_27_010.checksum(checked);
+    frame.extend(credits);
     frame.extend_from_slice(information);
     frame.push(check);
     Ok(frame)
@@ -249,6 +292,21 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_that_grants_carries_its_credits_before_its_information() {
+        let bytes = granting(6, 33).expect("frame");
+        let check = CRC_8_TS_27_010.checksum(&[0x1b, 0xff]);
+        assert_eq!(bytes, [0x1b, 0xff, 0x01, 33, check]);
+        let both = Frame {
+            credits: Some(2),
+            ..Frame::new(6, Control::Uih, b"data").expect("frame")
+        };
+        let bytes = encoded(&both);
+        assert_eq!(bytes.get(2..8), Some(&b"\x09\x02data"[..]), "not counted");
+        assert_eq!(Frame::decode(&bytes).expect("decode"), both);
+        assert_matches!(Frame::decode(&[0x1b, 0xff, 0x01]), Err(_), "cut off");
+    }
+
+    #[test]
     fn what_is_not_a_frame_is_refused() {
         let bytes = encoded(&Frame::new(4, Control::Uih, b"x").expect("frame"));
         assert_matches!(Frame::decode(&bytes[..2]), Err(_), "cut off");
@@ -268,6 +326,7 @@ mod tests {
         let built = Frame {
             dlci: 2,
             control: Control::Uih,
+            credits: None,
             information: vec![0; MAX_FRAME + 1],
         };
         assert_matches!(built.encode(), Err(_), "a frame built around new");

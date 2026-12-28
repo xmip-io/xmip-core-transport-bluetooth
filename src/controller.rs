@@ -222,8 +222,11 @@ mod tests {
         let bytes: Vec<u8> = (0..=255).cycle().take(64 * 1024 + 7).collect();
         let sent = bytes.clone();
         let sending = std::thread::spawn(move || client.send("", &sent));
-        let taken = Box::new(far).take_one().expect("taken");
-        sending.join().expect("the sender").expect("sent");
+        let taken = Box::new(far).take_one();
+        let sent = sending.join().expect("the sender");
+        let (Ok(taken), Ok(())) = (&taken, &sent) else {
+            panic!("taken: {taken:?}; sent: {sent:?}");
+        };
         assert_eq!(taken.bytes, bytes);
         assert_eq!(taken.origin_uri, format!("bt://{near}/3"));
         let (name, value) = transport::arrival_identity::peer_mac(&near);

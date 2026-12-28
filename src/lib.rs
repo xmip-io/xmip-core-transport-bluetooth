@@ -54,6 +54,8 @@ pub mod controller;
 #[cfg(feature = "declaration")]
 pub mod declaration;
 #[cfg(feature = "default")]
+pub mod flow;
+#[cfg(feature = "default")]
 pub mod l2cap;
 #[cfg(feature = "default")]
 pub mod link;

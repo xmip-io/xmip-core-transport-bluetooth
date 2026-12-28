@@ -20,6 +20,7 @@ use transport::error::{Result, classify, protocol_error};
 use transport::made::{Digested, Made};
 use transport::{Transport, Waiting};
 use xcore::lock::Locked;
+use xmip_core_transport_bluetooth::flow::{Granted, Parameters};
 use xmip_core_transport_bluetooth::rfcomm::{self, Control, Frame};
 use xmip_core_transport_bluetooth::{BluetoothTransport, Channel, Link, Peer};
 
@@ -40,18 +41,26 @@ type Taken = Arc<Mutex<Option<((u64, [u8; 32]), usize)>>>;
 /// A link whose channel is a far end in this process.
 struct Air(Taken);
 
-/// The far end: every command answered UA, every UIH frame's information
-/// digested as it comes, never held.
+/// The far end: every command answered UA, the link's flow control agreed,
+/// every UIH frame's information digested as it comes, never held, and the
+/// next ones granted.
 struct Digesting {
     answers: VecDeque<Vec<u8>>,
     digested: Digested,
     frames: usize,
+    granted: Granted,
     taken: Taken,
 }
 
 impl Channel for Digesting {
     fn send(&mut self, sdu: &[u8]) -> Result<()> {
         let frame = Frame::decode(sdu)?;
+        if frame.control == Control::Uih && frame.dlci == 0 {
+            let (_, answer) = Parameters::answered(&frame.information)?;
+            let answer = rfcomm::encoded(0, Control::Uih, &answer)?;
+            self.answers.push_back(answer);
+            return Ok(());
+        }
         if frame.control == Control::Uih {
             if frame.information.len() > rfcomm::N1 {
                 return Err(protocol_error("a UIH frame over N1"));
@@ -60,6 +69,10 @@ impl Channel for Digesting {
                 .write_all(&frame.information)
                 .map_err(|e| classify("digested", &e))?;
             self.frames += 1;
+            if let Some(credits) = self.granted.taken()? {
+                let granting = rfcomm::granting(frame.dlci, credits)?;
+                self.answers.push_back(granting);
+            }
             return Ok(());
         }
         if frame.control == Control::Disc && frame.dlci != 0 {
@@ -90,6 +103,7 @@ impl Link for Air {
             answers: VecDeque::new(),
             digested: Digested::default(),
             frames: 0,
+            granted: Granted::default(),
             taken: Arc::clone(&self.0),
         }))
     }

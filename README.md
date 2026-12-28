@@ -24,6 +24,15 @@ What a machine gives it, none of it root's at run time:
 
 Where either is missing the tests say SKIPPED, and why. The crate's tests carry a Stream of 64 KiB across the kernel's L2CAP between the two, and hold a page no controller answers refused, naming the device. The estate's service test carries a file through a node to the far end on the second (`.src/test/service/far_ends/controller.rs`). No real radio and no independent RFCOMM stack is driven (open problem 229).
 
+## Flow control
+
+A sender writes as many frames as the receiver granted and no more (`src/flow.rs`). L2CAP's basic mode has no flow control, and Linux drops a data unit that finds the receiving socket's buffer full, so a Stream arrived short and was taken as whole (open problem 722, 2026-12-28).
+
+- Before the data link opens, the two ends agree on RFCOMM's credit-based flow control with a parameter negotiation (PN) on the multiplexer's control channel. It grants the first 7 frames.
+- The receiver grants more as it takes frames, up to 40 not yet taken, in a frame that carries a credit octet. The kernel's socket holds that many several times over.
+- A client that did not agree to it is answered that the link is not open, and a server that does not take it is refused, since its frames could be lost.
+- A sender granted nothing within `timeout` fails and is tried again; its link was never closed, so the receiver takes nothing of it.
+
 ## Acknowledgement
 
 Acceptance is at most once (`AT_MOST_ONCE`). RFCOMM carries data in UIH frames that nothing acknowledges above the radio's own link, and the client's DISC is answered as it closes the link: nobody is left to tell how the receive cycle ended. Each data link's Stream arrives whole.
