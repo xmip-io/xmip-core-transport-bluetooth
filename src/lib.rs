@@ -179,8 +179,10 @@ impl BluetoothTransport {
         let Some((peer, mut channel)) = self.link.accept(self.timeout)? else {
             return Ok(None);
         };
-        let taken = session::served(&mut *channel)?;
-        channel.close()?;
+        // What one peer did on its own channel is that peer's failure.
+        let taken = session::served(&mut *channel)
+            .and_then(|taken| channel.close().map(|()| taken))
+            .map_err(|error| transport::turned::stalled(None, error))?;
         Ok(taken.map(|(dlci, bytes)| {
             let arrived = Arrived::whole(
                 format!("bt://{peer}/{}", dlci >> 1),
@@ -221,6 +223,10 @@ impl Transport for BluetoothTransport {
 
     fn sending(&self) -> transport::Sending {
         transport::Sending::Streamed("each UIH frame carries the next N1 bytes as the body is read")
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("the link's frames are put together until the peer closes it")
     }
 
     /// `target` may name a server channel, `bt://70:a8:d3:36:de:ad/3`,
