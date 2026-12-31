@@ -26,7 +26,7 @@ Where either is missing the tests say SKIPPED, and why. The crate's tests carry 
 
 ## Flow control
 
-A sender writes as many frames as the receiver granted and no more (`src/flow.rs`). L2CAP's basic mode has no flow control, and Linux drops a data unit that finds the receiving socket's buffer full, so a Stream arrived short and was taken as whole (open problem 722, 2026-12-28).
+A sender writes as many frames as the receiver granted and no more (`src/flow.rs`). L2CAP's basic mode has no flow control, and Linux drops a data unit that finds the receiving socket's buffer full, so a Stream arrived short and was taken as whole (problem 722, 2026-12-28).
 
 - Before the data link opens, the two ends agree on RFCOMM's credit-based flow control with a parameter negotiation (PN) on the multiplexer's control channel. It grants the first 7 frames.
 - The receiver grants more as it takes frames, up to 40 not yet taken, in a frame that carries a credit octet. The kernel's socket holds that many several times over.
